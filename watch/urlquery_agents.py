@@ -28,8 +28,9 @@ import urlquery_watch as uq  # noqa: E402
 RELAYS = [
     "httpbin.org", "httpbun.com", "itty.bitty.site", "codesandbox.io", "livecodes.io", "href.li", "postman-echo.com",
     "api.allorigins.win", "translate.goog", "webhook.site", "spoo.me", "httpbin.ceshiren.com", "httpbin.konghq.com",
+    "htmlpreview.github.io",  # seen 19 Nov wrapping a packed page; missed until it was added on 2 Dec
 ]
-CALLBACKS = ["webhook.site", "pipedream.net", "requestcatcher.com", "requestbin.net", "beeceptor.com", "interact.sh"]
+CALLBACKS = ["webhook.site", "pipedream.net", "requestcatcher.com", "requestbin.net", "beeceptor.com", "interact.sh", "ntfy.sh"]
 NOISE = {"www.w3.org", "httpbin.org", "httpbun.com", "webhook.site", "example.com", "g.alicdn.com"}
 
 
@@ -60,14 +61,14 @@ def main(out: Path, start: str, end: str) -> None:
     with httpx.Client(headers=uq.HEADERS, timeout=120) as client:
         for q in queries:
             n = 0
-            for off in range(0, 3000, 100):
-                got = uq.fetch(client, f"({q}) AND date:[{start} TO {end}]", off, 100)
+            for off in range(0, 3000, uq.PAGE):
+                got = uq.fetch(client, f"({q}) AND date:[{start} TO {end}]", off)
                 for r in got:
                     r.setdefault("matched", []).append(q)
                     rows.setdefault(r["id"], r)
                 n += len(got)
                 time.sleep(4)
-                if len(got) < 90:
+                if len(got) < uq.PAGE:
                     break
             print(f"{q}: {n}", flush=True)
     by_target: dict[str, list] = defaultdict(list)

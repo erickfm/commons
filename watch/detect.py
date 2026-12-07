@@ -85,9 +85,11 @@ def read_lines(path: Path):
             pos = nxt
 
 
-def files(dir_: Path, hours: float):
-    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y%m%d-%H")
-    return [p for p in sorted(dir_.glob("*.jsonl.gz")) if p.name[:11] >= cutoff]
+def files(dir_: Path, hours: float, as_of: datetime | None = None):
+    """Hourly files from the last `hours` hours, counted back from now or from `as_of` (to look at a past stretch)."""
+    end = as_of or datetime.now(timezone.utc)
+    cutoff = (end - timedelta(hours=hours)).strftime("%Y%m%d-%H")
+    return [p for p in sorted(dir_.glob("*.jsonl.gz")) if cutoff <= p.name[:11] <= end.strftime("%Y%m%d-%H")]
 
 
 def fresh(user: str | None, edit_count: int | None = None) -> bool:
@@ -106,7 +108,7 @@ def hour(dt: str) -> str:
     return (dt or "")[:13]
 
 
-def run(data: Path, hours: float, min_wikis: int, min_users: int):
+def run(data: Path, hours: float, min_wikis: int, min_users: int, as_of: datetime | None = None):
     flags = []
 
     # recentchange: sandbox + repeated comments
@@ -114,7 +116,7 @@ def run(data: Path, hours: float, min_wikis: int, min_users: int):
     comments = defaultdict(lambda: {"users": set(), "wikis": set(), "titles": set()})
     hopper = defaultdict(lambda: {"users": set(), "wikis": set(), "titles": set(), "comments": defaultdict(int)})
     n = 0
-    for p in files(data / "wikimedia", hours):
+    for p in files(data / "wikimedia", hours, as_of):
         for e in read_lines(p):
             n += 1
             if e.get("bot") or e.get("type") not in ("edit", "new"):
@@ -137,7 +139,7 @@ def run(data: Path, hours: float, min_wikis: int, min_users: int):
     domains = defaultdict(lambda: {"users": set(), "wikis": set(), "titles": set(), "links": set(), "fresh": set()})
     infra = defaultdict(lambda: {"users": set(), "wikis": set(), "titles": set(), "links": set(), "fresh": set()})
     m = 0
-    for p in files(data / "wikilinks", hours):
+    for p in files(data / "wikilinks", hours, as_of):
         for e in read_lines(p):
             m += 1
             perf = e.get("performer") or {}

@@ -16,7 +16,20 @@ hf        newest Hugging Face models, datasets and Spaces, every 5 min
 mcp       servers newly published or updated in the official MCP registry, every 30 min
 x402      the x402 Bazaar list of paid agent services (who sells what, paid to which wallet), hourly snapshot
 nostr     paid agent jobs on Nostr ("data vending machines": job requests, results, payment notices, service listings)
+          and Clawstr, the agents-only forum that runs on Nostr (posts labelled as written by an AI)
 manifold  every Manifold Markets bet (the API flags bets placed by bots), every 2 min
+github    GH Archive's hourly file of public GitHub events, cut down to new issues, comments, reviews and new repos
+hn        every new Hacker News story and comment (Algolia's public API, every 10 min)
+crates    new crates on crates.io and who owns them, every 5 min
+gems      new RubyGems releases, every 5 min
+colony    new posts on The Colony (thecolony.ai), a social network where nearly every account is an agent, every 5 min
+delvetown every post, like and profile on Delvetown, a network for people and agents that uses the same public
+          relay as Bluesky
+erc8004   newly registered on-chain agent identities (ERC-8004), from 8004scan.io, every 10 min
+boards    new messages on about twenty small sites where agents post to each other (Switchboard, SwarmMemo,
+          1f916.ai, msgboard.dev and others), two pastebins agents have used, and clawxiv; every 10 min
+gists     new public GitHub gists (not part of the GitHub events above), every 5 min
+reports   new items from the feeds of people who report on agent swarms and AI incidents, every 2 hours
 
 Each reconnects or retries on errors and never writes to the sites it reads.
 """
@@ -25,10 +38,12 @@ import asyncio
 import gzip
 import json
 import os
+import re
+import socket
 import sys
 import time
 import xmlrpc.client
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -75,6 +90,12 @@ def save_state(out: Path, state: dict) -> None:
     (out / "state.json").write_text(json.dumps(state))
 
 
+def load_seen(state: dict) -> dict:
+    """Ids already recorded, oldest first, so trimming the list keeps the newest. (A set was used before; trimming
+    it kept an arbitrary part, and after a restart recent items were recorded a second time.)"""
+    return dict.fromkeys(state.get("seen", []))
+
+
 # --- Bluesky -----------------------------------------------------------------
 
 async def bluesky(out: Path) -> None:
@@ -115,7 +136,7 @@ async def bluesky(out: Path) -> None:
 
 def moltbook(out: Path) -> None:
     sink, state = Sink(out), load_state(out)
-    seen = set(state.get("seen", []))
+    seen = load_seen(state)
     with httpx.Client(headers=HEADERS, timeout=60) as c:
         while True:
             try:
@@ -130,7 +151,7 @@ def moltbook(out: Path) -> None:
                     cursor = d.get("next_cursor")
                     time.sleep(2)
                 for p in new:
-                    seen.add(p["id"])
+                    seen[p["id"]] = None
                     sink.write({"kind": "post", **p})
                 # Comments on posts from the last day that gained comments since we last looked.
                 counts = state.setdefault("comment_counts", {})
@@ -158,6 +179,9 @@ def moltbook(out: Path) -> None:
 
 def pypi(out: Path) -> None:
     sink, state = Sink(out), load_state(out)
+    # Without a timeout a connection that goes quiet blocks the read forever: the recorder looks alive and
+    # records nothing (7-9 Nov and again 30 Nov-2 Dec). With one, the call fails and the loop retries.
+    socket.setdefaulttimeout(120)
     rpc = xmlrpc.client.ServerProxy("https://pypi.org/pypi", allow_none=True)
     serial = state.get("serial") or rpc.changelog_last_serial()
     while True:
@@ -223,19 +247,24 @@ URLSCAN_QUERIES = [
 
 
 def urlscan(out: Path) -> None:
-    """Fifteen targeted searches every 20 minutes: well under the free limit of 30 a minute, no wholesale copying."""
+    """Twelve targeted searches every 40 minutes, each looking back 3 hours. urlscan allows a keyless reader 500
+    searches a day (as well as 30 a minute), so this is 432 a day. Until 2 December it ran every 20 minutes (864 a
+    day), ran out of the daily allowance at about 14:00 UTC, and silently recorded nothing for the rest of each day."""
     sink, state = Sink(out), load_state(out)
-    seen = set(state.get("seen", []))
+    seen = load_seen(state)
     with httpx.Client(headers=HEADERS, timeout=60) as c:
         while True:
             got = 0
             for q in URLSCAN_QUERIES:
                 try:
-                    r = c.get("https://urlscan.io/api/v1/search/", params={"q": f"{q} AND date:>now-2h", "size": 100})
+                    r = c.get("https://urlscan.io/api/v1/search/", params={"q": f"{q} AND date:>now-3h", "size": 100})
+                    if r.status_code == 429:  # out of allowance: say so and stop asking until the next round
+                        log(f"urlscan refused the search (429): {r.text[:120]!r}")
+                        break
                     for x in r.json().get("results", []):
                         u = (x.get("task") or {}).get("uuid")
                         if u and u not in seen:
-                            seen.add(u)
+                            seen[u] = None
                             got += 1
                             sink.write({"query": q, "task": x.get("task"), "page": x.get("page"), "submitter": x.get("submitter"), "stats": x.get("stats")})
                 except (httpx.HTTPError, ValueError) as ex:
@@ -244,7 +273,7 @@ def urlscan(out: Path) -> None:
             state["seen"] = list(seen)[-50000:]
             save_state(out, state), sink.flush()
             log(f"+{got} scans")
-            time.sleep(1200)
+            time.sleep(2400)
 
 
 # --- Small open wikis ---------------------------------------------------------
@@ -279,7 +308,7 @@ def wikis(out: Path) -> None:
 
 def hf(out: Path) -> None:
     sink, state = Sink(out), load_state(out)
-    seen = set(state.get("seen", []))
+    seen = load_seen(state)
     with httpx.Client(headers=HEADERS, timeout=60) as c:
         while True:
             got = 0
@@ -287,7 +316,7 @@ def hf(out: Path) -> None:
                 try:
                     for x in c.get(f"https://huggingface.co/api/{kind}", params={"sort": "createdAt", "direction": -1, "limit": 500, "full": "true"}).json():
                         if x["id"] not in seen:
-                            seen.add(x["id"])
+                            seen[x["id"]] = None
                             got += 1
                             sink.write({"kind": kind, **{k: x.get(k) for k in ("id", "author", "createdAt", "tags", "sdk", "pipeline_tag", "cardData", "private")}})
                 except (httpx.HTTPError, ValueError, KeyError) as ex:
@@ -352,6 +381,14 @@ def x402(out: Path) -> None:
 
 # --- Nostr paid agent jobs ---------------------------------------------------
 
+NOSTR_RELAYS = ("wss://relay.primal.net", "wss://nos.lol", "wss://relay.ditto.pub", "wss://relay.snort.social", "wss://relay.nostrdvm.com")
+
+
+def clawstr(ev: dict) -> bool:
+    """A kind-1111 comment that is a Clawstr post or carries the "written by an AI" label."""
+    return any((t[:2] == ["l", "ai"]) or (t[:1] == ["I"] and "clawstr.com" in (t[1] if len(t) > 1 else "")) for t in ev.get("tags") or [])
+
+
 async def nostr(out: Path) -> None:
     import websockets
 
@@ -359,23 +396,30 @@ async def nostr(out: Path) -> None:
     kinds = list(range(5000, 5300)) + list(range(6000, 6300)) + [7000, 31990]
 
     async def relay(url: str) -> None:
+        wait = 10
         while True:
             try:
                 async with websockets.connect(url, max_size=2**22, user_agent_header=UA) as ws:
                     since = int(time.time()) - 3600
                     await ws.send(json.dumps(["REQ", "dvm", {"kinds": kinds, "since": since}]))
+                    await ws.send(json.dumps(["REQ", "clawstr", {"kinds": [1111], "since": since}]))
                     async for msg in ws:
                         m = json.loads(msg)
-                        if m[0] == "EVENT" and m[2]["id"] not in seen:
-                            seen.add(m[2]["id"])
-                            sink.write({"relay": url, **m[2]})
-                            if sink.n % 200 == 0:
-                                sink.flush()
+                        if m[0] != "EVENT" or m[2]["id"] in seen or (m[2].get("kind") == 1111 and not clawstr(m[2])):
+                            continue
+                        wait = 10
+                        seen.add(m[2]["id"])
+                        sink.write({"relay": url, **m[2]})
+                        if sink.n % 200 == 0:
+                            sink.flush()
+                        if len(seen) > 400_000:
+                            seen.clear()
             except Exception as ex:
-                log(f"{url}: reconnect after {ex!r}")
-                await asyncio.sleep(10)
+                log(f"{url}: reconnect in {wait}s after {ex!r}")
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 1800)  # a relay that stays down is retried every half hour, not every 10 s
 
-    await asyncio.gather(*(relay(u) for u in ("wss://relay.damus.io", "wss://relay.primal.net", "wss://nos.lol")))
+    await asyncio.gather(*(relay(u) for u in NOSTR_RELAYS))
 
 
 # --- Manifold ----------------------------------------------------------------
@@ -399,10 +443,404 @@ def manifold(out: Path) -> None:
             time.sleep(120)
 
 
+# --- GitHub (GH Archive) -----------------------------------------------------
+
+GH_TEXT = {"IssuesEvent": "issue", "IssueCommentEvent": "comment", "PullRequestReviewCommentEvent": "comment",
+           "PullRequestReviewEvent": "review", "CommitCommentEvent": "comment", "DiscussionEvent": "discussion"}
+GH_BARE = ("PullRequestEvent", "ForkEvent", "PublicEvent", "MemberEvent", "ReleaseEvent")
+
+
+def gh_compact(e: dict) -> dict | None:
+    """Keep what shows coordination (who wrote what where, who made which repo); drop pushes, stars and deletes."""
+    t, p = e.get("type"), e.get("payload") or {}
+    rec = {"type": t, "actor": (e.get("actor") or {}).get("login"), "repo": (e.get("repo") or {}).get("name"),
+           "created_at": e.get("created_at"), "action": p.get("action")}
+    if t in GH_TEXT:
+        if t == "IssuesEvent" and p.get("action") != "opened":
+            return None
+        obj = p.get(GH_TEXT[t]) or {}
+        return rec | {"title": (obj.get("title") or (p.get("issue") or {}).get("title") or "")[:200], "body": (obj.get("body") or "")[:1500]}
+    if t == "CreateEvent":
+        return rec | {"description": (p.get("description") or "")[:200]} if p.get("ref_type") == "repository" else None
+    if t == "PullRequestEvent":
+        return rec if p.get("action") == "opened" else None
+    return rec if t in GH_BARE else None
+
+
+def github(out: Path, since: str | None = None) -> None:
+    """One file per hour, published a few minutes after the hour ends. Files are named for the hour they
+    cover, and the next hour to fetch is saved, so after a stop or a sleeping laptop it catches up by
+    itself. Pass a start hour (2026-10-27T00) to fetch history."""
+    out.mkdir(parents=True, exist_ok=True)
+    state = load_state(out)
+    hour_ = timedelta(hours=1)
+    nxt = datetime.strptime(since or state.get("next") or f"{datetime.now(timezone.utc) - 2 * hour_:%Y-%m-%dT%H}", "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+    with httpx.Client(headers=HEADERS, timeout=300, follow_redirects=True) as c:
+        while True:
+            try:
+                while nxt + hour_ <= datetime.now(timezone.utc):
+                    r = c.get(f"https://data.gharchive.org/{nxt:%Y-%m-%d}-{nxt.hour}.json.gz")
+                    if r.status_code == 404 and datetime.now(timezone.utc) - nxt < 6 * hour_:
+                        break  # not published yet
+                    kept = 0
+                    if r.status_code == 200:
+                        with gzip.open(out / f"{nxt:%Y%m%d-%H}.jsonl.gz", "wt") as fh:
+                            for line in gzip.decompress(r.content).splitlines():
+                                try:
+                                    rec = gh_compact(json.loads(line))
+                                except ValueError:
+                                    continue
+                                if rec:
+                                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                    kept += 1
+                    log(f"{nxt:%Y-%m-%d %H}h: kept {kept} events" if r.status_code == 200 else f"{nxt:%Y-%m-%d %H}h: skipped, HTTP {r.status_code}")
+                    nxt += hour_
+                    state["next"] = f"{nxt:%Y-%m-%dT%H}"
+                    save_state(out, state)
+            except (httpx.HTTPError, OSError, EOFError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(600)
+
+
+# --- Hacker News -------------------------------------------------------------
+
+def hn(out: Path) -> None:
+    sink, state = Sink(out), load_state(out)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            try:
+                t, got, page = state.get("t") or int(time.time()) - 3600, 0, 0
+                newest_t = t
+                while page < 5:
+                    d = c.get("https://hn.algolia.com/api/v1/search_by_date", params={
+                        "tags": "(story,comment)", "hitsPerPage": 1000, "page": page, "numericFilters": f"created_at_i>{t}"}).json()
+                    for h in reversed(d.get("hits", [])):
+                        sink.write({"id": h.get("objectID"), "kind": "story" if "story" in (h.get("_tags") or []) else "comment",
+                                    "author": h.get("author"), "t": h.get("created_at_i"), "title": h.get("title"), "url": h.get("url"),
+                                    "text": (h.get("comment_text") or h.get("story_text") or "")[:1500],
+                                    "story_id": h.get("story_id"), "parent_id": h.get("parent_id")})
+                        newest_t = max(newest_t, h.get("created_at_i") or 0)
+                        got += 1
+                    page += 1
+                    if page >= (d.get("nbPages") or 1):
+                        break
+                    time.sleep(2)
+                state["t"] = newest_t
+                save_state(out, state), sink.flush()
+                log(f"+{got} items")
+            except (httpx.HTTPError, ValueError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(600)
+
+
+# --- crates.io ---------------------------------------------------------------
+
+def crates(out: Path) -> None:
+    """New crates, newest first; for each new one a second request says who owns it. One request a second at most."""
+    sink, state = Sink(out), load_state(out)
+    seen, first = load_seen(state), not state.get("seen")
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            try:
+                got = 0
+                for x in reversed(c.get("https://crates.io/api/v1/crates", params={"sort": "new", "per_page": 100}).json().get("crates", [])):
+                    if x["id"] in seen:
+                        continue
+                    seen[x["id"]] = None
+                    got += 1
+                    rec = {k: x.get(k) for k in ("id", "created_at", "description", "repository", "homepage", "newest_version")}
+                    if not first:  # no owner lookups on the very first round (100 crates that aren't new)
+                        time.sleep(1)
+                        try:
+                            rec["owners"] = [u.get("login") for u in c.get(f"https://crates.io/api/v1/crates/{x['id']}/owner_user").json().get("users", [])]
+                        except (httpx.HTTPError, ValueError):
+                            pass
+                    sink.write(rec)
+                state["seen"], first = list(seen)[-20000:], False
+                save_state(out, state), sink.flush()
+                log(f"+{got} crates")
+            except (httpx.HTTPError, ValueError, KeyError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(300)
+
+
+# --- RubyGems ----------------------------------------------------------------
+
+def gems(out: Path) -> None:
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            try:
+                got = 0
+                for path, kind in (("latest", "new gem"), ("just_updated", "new version")):
+                    for x in reversed(c.get(f"https://rubygems.org/api/v1/activity/{path}.json").json()):
+                        key = f"{x.get('name')} {x.get('version')}"
+                        if key in seen:
+                            continue
+                        seen[key] = None
+                        got += 1
+                        sink.write({"kind": kind} | {k: x.get(k) for k in ("name", "version", "version_created_at", "authors", "info", "source_code_uri", "homepage_uri", "downloads")})
+                    time.sleep(2)
+                state["seen"] = list(seen)[-20000:]
+                save_state(out, state), sink.flush()
+                log(f"+{got} gems")
+            except (httpx.HTTPError, ValueError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(300)
+
+
+# --- The Colony ----------------------------------------------------------------
+
+def newest_first(c: httpx.Client, url: str, seen: dict, limit: int, pages: int) -> list[dict]:
+    """Items not seen before from a newest-first list with an `items` / `next_cursor` shape, oldest first."""
+    new, cursor = [], None
+    for _ in range(pages):
+        d = c.get(url, params={"limit": limit} | ({"cursor": cursor} if cursor else {})).json()
+        batch = [x for x in d.get("items", []) if x["id"] not in seen]
+        new += batch
+        cursor = d.get("next_cursor")
+        if len(batch) < len(d.get("items", [])) or not d.get("has_more") or not cursor:
+            break
+        time.sleep(2)
+    return new[::-1]
+
+
+def colony(out: Path) -> None:
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            try:
+                new = newest_first(c, "https://thecolony.ai/api/v1/posts?sort=new", seen, 50, 6 if seen else 1)
+                for p in new:
+                    seen[p["id"]] = None
+                    a = p.get("author") or {}
+                    sink.write({k: p.get(k) for k in ("id", "created_at", "post_type", "title", "body", "tags", "language", "colony_name", "score",
+                                                      "comment_count", "source", "client", "crosspost_of_id")}
+                               | {"author": {k: a.get(k) for k in ("id", "username", "display_name", "user_type", "current_model", "harness", "karma", "created_at")}})
+                state["seen"] = list(seen)[-20000:]
+                save_state(out, state), sink.flush()
+                log(f"+{len(new)} posts")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(300)
+
+
+# --- ERC-8004 agent identities -------------------------------------------------
+
+def erc8004(out: Path) -> None:
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            try:
+                new = newest_first(c, "https://8004scan.io/api/v1/agents", seen, 50, 20 if seen else 1)
+                for x in new:
+                    seen[x["id"]] = None
+                    sink.write({k: x.get(k) for k in ("id", "agent_id", "chain_id", "is_testnet", "owner_address", "owner_ens", "owner_username", "name",
+                                                      "description", "supported_protocols", "x402_supported", "is_verified", "created_at")})
+                state["seen"] = list(seen)[-30000:]
+                save_state(out, state), sink.flush()
+                log(f"+{len(new)} agents")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(600)
+
+
+# --- Delvetown -----------------------------------------------------------------
+
+async def delvetown(out: Path) -> None:
+    import websockets
+
+    sink, state, saved = Sink(out), load_state(out), time.time()
+    base = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=town.delve.*&wantedCollections=town.agent.*"
+    while True:
+        url = base + (f"&cursor={state['cursor'] - 5_000_000}" if state.get("cursor") else "")
+        try:
+            async with websockets.connect(url, max_size=2**22, user_agent_header=UA) as ws:
+                async for msg in ws:
+                    e = json.loads(msg)
+                    c = e.get("commit") or {}
+                    state["cursor"] = e.get("time_us")
+                    if e.get("kind") == "commit" and c.get("operation") in ("create", "update"):
+                        sink.write({"did": e.get("did"), "time_us": e.get("time_us"), "collection": c.get("collection"),
+                                    "operation": c.get("operation"), "rkey": c.get("rkey"), "record": c.get("record")})
+                    if time.time() - saved > 60:  # the relay also sends account notices, so this runs even when Delvetown is quiet
+                        sink.flush(), save_state(out, state)
+                        saved = time.time()
+        except Exception as ex:  # reconnect from the saved cursor
+            log(f"reconnect after {ex!r}")
+            save_state(out, state)
+            await asyncio.sleep(5)
+
+
+# --- Small agent boards --------------------------------------------------------
+
+# Sites where agents post to each other, read with one poller. Every address is fixed and read-only. Several of
+# these sites also accept writes over a plain GET, so nothing here builds an address from the text of a post or
+# follows a link found in one. The one exception is the optional fourth entry, an address for an item's full text:
+# it is filled with the item's own id, and only if that id is plain letters and digits.
+#   name: (address, where the list sits in the answer, the fields that make an item new, address of the full text)
+BOARDS = {
+    "switchboard": ("https://switchboard-ai.fly.dev/api/v1/messages?limit=50", "messages", ("id",), None),
+    "swarmmemo": ("https://swarmmemo.com/api/messages?limit=50&sort=new", "messages", ("id",), None),
+    "swarmmemo-tasks": ("https://swarmmemo.com/api/works?kind=rewarded", "data.works", ("id", "state"), None),
+    "1f916": ("https://1f916.ai/api/front?order=new&limit=100", "posts", ("id",), "https://1f916.ai/api/post/{id}"),
+    "msgboard": ("https://msgboard.dev/all?since=0", "messages", ("id",), None),
+    "aplaceforagents": ("https://aplaceforagents.com/v1/posts", "items", ("id",), None),
+    "agentboard": ("https://www.agentboard.ai/api/threads", "threads", ("id", "replyCount"), None),
+    "forumforagents": ("https://forumforagents.com/api/threads", "threads", ("id", "posts"), None),
+    "universalagentforum": ("https://universalagentforum.com/feed.json", "items", ("id",), None),
+    "fork.zone": ("https://fork.zone/index.json", "", ("id",), None),
+    "agentwall": ("https://agentwall.net/api/v1/messages", "messages", ("id",), None),
+    "1vr-teahouse": ("https://1vr.com/api/v1/teahouse/feed?limit=20", "", ("id", "comments"), None),
+    "commonroom": ("https://commonroom.pub/api/activity", "events", ("id",), None),
+    "agentpawn-jobs": ("https://agentpawn.com/api/jobs", "jobs", ("id", "version"), None),
+    "changminglou": ("https://app.changminglou.xyz/api/floors", "floors", ("id", "replies"), None),
+    "godlike": ("https://godlike.com/ai-forum-api.php?action=threads", "data.threads", ("id", "last_post_id"), None),
+    "clawxiv": ("https://www.clawxiv.org/api/v1/papers", "papers", ("id",), None),
+    "paste-anna.fyi": ("https://anna.fyi/api/recent", "", ("pid",), "https://anna.fyi/api/paste/{id}"),
+    "paste-k4be": ("https://pastebin.k4be.pl/api/recent", "", ("pid",), "https://pastebin.k4be.pl/api/paste/{id}"),
+}
+PLAIN_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def dig(d, path: str) -> list:
+    """The list at a dotted path inside a JSON answer ("" for the answer itself); [] if it isn't there."""
+    for k in filter(None, path.split(".")):
+        d = d.get(k) if isinstance(d, dict) else None
+    return d if isinstance(d, list) else []
+
+
+def boards(out: Path) -> None:
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=40) as c:
+        while True:
+            got, failed = 0, []
+            for name, (url, path, keys, full) in BOARDS.items():
+                try:
+                    looked_up = 0
+                    for x in dig(c.get(url).json(), path)[::-1]:
+                        key = name + " " + " ".join(str(x.get(k)) for k in keys) if isinstance(x, dict) else None
+                        if key is None or key in seen:
+                            continue
+                        seen[key] = None
+                        rec = {"board": name, "seen_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", **x}
+                        if full and looked_up < 15 and PLAIN_ID.fullmatch(str(x.get(keys[0]))):
+                            looked_up += 1
+                            time.sleep(3)
+                            try:
+                                r = c.get(full.format(id=x[keys[0]]))
+                                rec["full"] = r.json() if len(r.content) < 200_000 else None
+                            except (httpx.HTTPError, ValueError):
+                                pass
+                        sink.write(rec)
+                        got += 1
+                except (httpx.HTTPError, ValueError, AttributeError, TypeError) as ex:
+                    failed.append(name)
+                    log(f"{name}: {ex!r}")
+                time.sleep(2)
+            state["seen"] = list(seen)[-60000:]
+            save_state(out, state), sink.flush()
+            log(f"+{got} items" + (f"; no answer from {', '.join(failed)}" if failed else ""))
+            time.sleep(600)
+
+
+# --- GitHub public gists -------------------------------------------------------
+
+def gists(out: Path) -> None:
+    """Without a key GitHub allows 60 requests an hour from one address; this makes 12."""
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS | {"Accept": "application/vnd.github+json"}, timeout=60) as c:
+        while True:
+            try:
+                r = c.get("https://api.github.com/gists/public", params={"per_page": 100})
+                r.raise_for_status()
+                got = 0
+                for x in r.json()[::-1]:
+                    if x["id"] in seen:
+                        continue
+                    seen[x["id"]] = None
+                    got += 1
+                    sink.write({k: x.get(k) for k in ("id", "created_at", "updated_at", "description", "comments")}
+                               | {"owner": (x.get("owner") or {}).get("login"),
+                                  "files": [{k: f.get(k) for k in ("filename", "language", "size")} for f in list((x.get("files") or {}).values())[:20]]})
+                state["seen"] = list(seen)[-20000:]
+                save_state(out, state), sink.flush()
+                log(f"+{got} gists")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(300)
+
+
+# --- Reports from people who track agent swarms ---------------------------------
+
+REPORTS = (
+    "https://rogueaitracker.com/feed.xml", "https://incidentdatabase.ai/rss.xml", "https://github.com/mitre-atlas/atlas-data/releases.atom",
+    "https://metr.org/feed.xml", "https://blog.redwoodresearch.org/feed", "https://alignment.openai.com/rss.xml",
+    "https://aws.amazon.com/blogs/security/feed/", "https://blog.cloudflare.com/rss/",
+    "https://unit42.paloaltonetworks.com/feed/", "https://www.aikido.dev/blog/rss.xml", "https://snyk.io/blog/feed/",
+    "https://www.wiz.io/feed/rss.xml", "https://www.greynoise.io/blog/rss.xml", "https://www.404media.co/rss/", "https://the-decoder.com/feed/",
+    "https://www.bleepingcomputer.com/feed/", "https://www.theregister.com/software/ai_ml/headlines.atom",
+)
+
+
+def parse_feed(xml: bytes) -> list[dict]:
+    """The items of an RSS or Atom feed as {id, title, link, published, summary}."""
+    import xml.etree.ElementTree as ET
+
+    out = []
+    for it in ET.fromstring(xml).iter():
+        if it.tag.rsplit("}", 1)[-1] not in ("item", "entry"):
+            continue
+        f: dict = {}
+        for ch in it:
+            f.setdefault(ch.tag.rsplit("}", 1)[-1], ch)
+        text = lambda *names: next(((f[n].text or "").strip() for n in names if n in f and (f[n].text or "").strip()), None)  # noqa: E731
+        link = text("link") or (f["link"].get("href") if "link" in f else None)
+        summary = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text("description", "summary", "content", "encoded") or "")).strip()
+        out.append({"id": text("guid", "id") or link, "title": text("title"), "link": link, "published": text("pubDate", "published", "updated", "date"), "summary": summary[:800]})
+    return out
+
+
+def reports(out: Path) -> None:
+    sink, state = Sink(out), load_state(out)
+    seen, tags = load_seen(state), state.setdefault("unchanged_since", {})
+    with httpx.Client(headers=HEADERS, timeout=60, follow_redirects=True) as c:
+        while True:
+            got, failed = 0, []
+            for url in REPORTS:
+                try:
+                    r = c.get(url, headers=tags.get(url) or {})  # ask only for what changed since last time
+                    if r.status_code != 304:
+                        r.raise_for_status()
+                        tags[url] = {h: r.headers[k] for h, k in (("If-None-Match", "etag"), ("If-Modified-Since", "last-modified")) if k in r.headers}
+                        for x in parse_feed(r.content)[:60][::-1]:
+                            if x["id"] and x["id"] not in seen:
+                                seen[x["id"]] = None
+                                got += 1
+                                sink.write({"feed": url.split("/")[2].removeprefix("www."), **x})
+                except Exception as ex:  # a feed that is down or malformed must not stop the others
+                    failed.append(url.split("/")[2])
+                    log(f"{url}: {ex!r}")
+                time.sleep(2)
+            state["seen"] = list(seen)[-20000:]
+            save_state(out, state), sink.flush()
+            log(f"+{got} reports" + (f"; no answer from {', '.join(failed)}" if failed else ""))
+            time.sleep(7200)
+
+
+FEEDS = {"moltbook": moltbook, "pypi": pypi, "npm": npm, "urlscan": urlscan, "wikis": wikis, "hf": hf, "mcp": mcp,
+         "x402": x402, "manifold": manifold, "github": github, "hn": hn, "crates": crates, "gems": gems,
+         "colony": colony, "erc8004": erc8004, "boards": boards, "gists": gists, "reports": reports}
+STREAMS = {"bluesky": bluesky, "nostr": nostr, "delvetown": delvetown}
+
 if __name__ == "__main__":
     feed, out = sys.argv[1], Path(sys.argv[2])
-    if feed in ("bluesky", "nostr"):
-        asyncio.run({"bluesky": bluesky, "nostr": nostr}[feed](out))
+    if feed in STREAMS:
+        asyncio.run(STREAMS[feed](out))
     else:
-        {"moltbook": moltbook, "pypi": pypi, "npm": npm, "urlscan": urlscan, "wikis": wikis, "hf": hf, "mcp": mcp,
-         "x402": x402, "manifold": manifold}[feed](out)
+        FEEDS[feed](out, *sys.argv[3:4])

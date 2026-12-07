@@ -6,7 +6,10 @@
 urlquery.net is a public URL scanner: anyone (or any agent) can submit a link, and the results are
 public. Agent fleets have shown up here because agents use scanners to fetch pages they can't reach
 directly. This reads only the public search listing, one request at a time with pauses, and stores
-date, URL, report id, IP, network and detection counts. It never submits anything.
+date, URL, report id, IP, country and detection counts. It never submits anything.
+
+The site was rebuilt in October 2026: the listing moved to /api/htmx/search/reports/results, pages
+are a fixed 24 rows, and the network (ASN) column is gone, so newer records have no "asn".
 """
 
 import html
@@ -20,40 +23,41 @@ from pathlib import Path
 
 import httpx
 
-SEARCH = "https://urlquery.net/api/htmx/search/"
+SEARCH = "https://urlquery.net/api/htmx/search/reports/results"
+PAGE = 24  # rows per page; the site no longer takes a page-size parameter
 HEADERS = {
     "User-Agent": f"swarm-watch-research/0.1 (read-only research; {os.environ.get('WATCH_CONTACT', 'https://github.com/erickfm/commons')})",
     "HX-Request": "true",
-    "HX-Current-URL": "https://urlquery.net/search",
+    "HX-Current-URL": "https://urlquery.net/search/reports",
 }
 ROW = re.compile(r"<tr.*?</tr>", re.S)
+SIGNALS = {"URLQuery": "UQ", "IDS": "IDS", "TDS": "TDS"}
 
 
 def parse(page: str) -> list[dict]:
     rows = []
     for r in ROW.findall(page):
-        rid = re.search(r'href="/report/([0-9a-f-]{36})"', r)
-        if not rid:
+        link = re.search(r'href="/report/([0-9a-f-]{36})"[^>]*>([^<]*)</a>', r)
+        if not link:
             continue
-        url = re.search(r'href="/report/[0-9a-f-]{36}"[^>]*>([^<]*)</a>', r)
-        when = re.search(r">(\d{4}-\d\d-\d\d \d\d:\d\d)<", r)
-        ip = re.search(r'search\?q=ip\.addr:([^"]+)"', r)
-        asn = re.search(r'title="(#\d+[^"]*)"', r)
-        country = re.search(r'flags/(\w+)\.png', r)
-        det = dict(re.findall(r"<span>(UQ|IDS|TDS)</span>\s*<span[^>]*>(\d+)</span>", r))
+        when = re.search(r'datetime="(\d{4}-\d\d-\d\d)T(\d\d:\d\d)(:\d\d)?Z?"', r)
+        ip = re.search(r'ip-literal">([^<]+)<', r)
+        country = re.search(r"flags/(\w+)\.", r)
+        det = {SIGNALS[k]: int(v) for k, v in re.findall(r">(URLQuery|IDS|TDS) <strong>(\d+)</strong>", r)}
         rows.append({
-            "id": rid.group(1), "dt": when.group(1) if when else None, "url": html.unescape(url.group(1)) if url else None,
-            "ip": ip.group(1) if ip else None, "asn": html.unescape(asn.group(1)) if asn else None,
-            "country": country.group(1) if country else None, "det": {k: int(v) for k, v in det.items()},
+            "id": link.group(1), "dt": f"{when.group(1)} {when.group(2)}" if when else None,
+            "url": html.unescape(link.group(2)).strip() or None, "ip": ip.group(1).strip() if ip else None,
+            "country": country.group(1) if country else None, "det": det,
         })
     return rows
 
 
-def fetch(client: httpx.Client, q: str, offset: int, limit: int = 100) -> list[dict]:
+def fetch(client: httpx.Client, q: str, offset: int) -> list[dict]:
+    """One page (up to PAGE rows) of the listing, newest first."""
     for attempt in range(5):
         try:
-            r = client.get(SEARCH, params={"q": q, "limit": limit, "offset": offset, "view": "list", "type": "reports"})
-            if r.status_code == 204:
+            r = client.get(SEARCH, params={"q": q} | ({"offset": offset} if offset else {}))
+            if r.status_code == 204 or (r.status_code == 400 and offset):  # past the last page
                 return []
             r.raise_for_status()
             return parse(r.text)
@@ -92,11 +96,19 @@ def live(out: Path) -> None:
         while True:
             today = datetime.now(timezone.utc).date()
             q = f"date:[{today - timedelta(days=1)} TO {today + timedelta(days=1)}]"
-            got = 0
-            for off in (0, 100):  # ~10-15 scans a minute, so two pages cover 5 minutes with room to spare
-                got += save(out, fetch(client, q, off), seen)
+            got, empty = 0, 0
+            # Keep paging until a page has nothing new, so a slow poll or a busy spell loses nothing.
+            # A round that finds no rows at all is logged loudly: that is how a site change shows up.
+            for off in range(0, PAGE * 40, PAGE):
+                rows = fetch(client, q, off)
+                new = save(out, rows, seen)
+                got += new
+                empty += not rows
                 time.sleep(3)
-            print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} +{got}", flush=True)
+                if not new:
+                    break
+            note = "  WARNING: listing came back empty, has the site changed?" if empty and not got and off == 0 else ""
+            print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} +{got}{note}", flush=True)
             time.sleep(300)
 
 

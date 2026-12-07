@@ -1,0 +1,105 @@
+"""The swarm-watch helpers that parse other people's pages and group records."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "watch"))
+
+import classify  # noqa: E402
+import feeds  # noqa: E402
+import urlquery_watch  # noqa: E402
+
+ROW = (
+    '<tr><td class="mono nowrap"><time datetime="2026-11-20T15:18:47Z">20 Nov 2026 · 15:18 UTC</time></td>'
+    '<td class="report-source"><a class="mono report-list-url" href="/report/f7f13bc6-b491-4179-a70f-8e939602efce" data-x>'
+    "https://httpbin.org/base64/PGgxPkhpPC9oMT4=&amp;a=1</a></td>"
+    '<td class="mono nowrap"><span class="ip-value"><img class="country-flag" src="/static/images/flags/US.36cce5cae3d2.png">'
+    ' <span class="mono ip-literal">151.101.3.52</span></span></td><td class="report-list-signals">'
+    '<span class="count-chip">URLQuery <strong>2</strong></span><span class="count-chip">IDS <strong>0</strong></span>'
+    '<span class="count-chip">TDS <strong>1</strong></span></td></tr>'
+)
+
+
+def test_urlquery_row():
+    assert urlquery_watch.parse("<table><tr><th>URL</th></tr>" + ROW + "</table>") == [{
+        "id": "f7f13bc6-b491-4179-a70f-8e939602efce", "dt": "2026-11-20 15:18", "url": "https://httpbin.org/base64/PGgxPkhpPC9oMT4=&a=1",
+        "ip": "151.101.3.52", "country": "US", "det": {"UQ": 2, "IDS": 0, "TDS": 1}}]
+
+
+def test_numbered_family():
+    recs = [{"id": f"outn/swarm-agent-{i}", "author": "outn"} for i in range(6)] + [{"id": "someone/model-v2", "author": "x"}]
+    (fam,) = classify.families("Hugging Face", recs, lambda r: r["id"], lambda r: r["author"])
+    assert fam["numbered_family"] == "outn/swarm-agent-#" and fam["count"] == 6 and fam["publishers"] == ["outn"]
+
+
+def test_link_groups_skips_malformed_links():
+    recs = [{"links": ["http://[bad", "https://example.org/x?utm=1"], "did": f"d{i}"} for i in range(5)]
+    (g,) = classify.link_groups("bluesky", recs, lambda r: r["links"], lambda r: r["did"])
+    assert g["link"] == "https://example.org/x" and g["link_shared_by"] == 5
+
+
+def test_github_groups_need_several_accounts_and_repos():
+    body = "Hello maintainers, I am an autonomous agent auditing this repository for a security issue in the login flow. " * 2
+    recs = [{"type": "IssuesEvent", "actor": f"acct{i}", "repo": f"org{i}/repo{i}", "title": "Security audit", "body": body} for i in range(5)]
+    (g,) = classify.github_groups(recs + [{"type": "ForkEvent", "actor": "a", "repo": "b/c"}])
+    assert g["accounts"] == 5 and g["repos"] == 5 and g["mentions_an_ai_agent"] == 5
+    assert classify.github_groups(recs[:2]) == []
+
+
+def test_gh_compact_keeps_text_and_drops_noise():
+    e = {"type": "IssuesEvent", "actor": {"login": "a"}, "repo": {"name": "o/r"}, "created_at": "t",
+         "payload": {"action": "opened", "issue": {"title": "T", "body": "B"}}}
+    assert feeds.gh_compact(e) == {"type": "IssuesEvent", "actor": "a", "repo": "o/r", "created_at": "t", "action": "opened", "title": "T", "body": "B"}
+    assert feeds.gh_compact(e | {"payload": {"action": "closed", "issue": {}}}) is None
+    assert feeds.gh_compact(e | {"type": "PushEvent"}) is None
+
+
+def test_clawstr_filter():
+    assert feeds.clawstr({"tags": [["L", "agent"], ["l", "ai", "agent"]]})
+    assert feeds.clawstr({"tags": [["I", "https://clawstr.com/c/intros"]]})
+    assert not feeds.clawstr({"tags": [["I", "https://example.com/post"], ["k", "1111"]]})
+
+
+def test_backfill_files_by_event_hour(tmp_path):
+    """Backfilled records go into the hour they happened in, skip what is already there, and stay
+    out of the newest existing file, which the recorder may still have open."""
+    import gzip
+    import json
+    from datetime import datetime, timezone
+
+    import backfill
+
+    def hour(h):
+        return datetime(2026, 11, 20, h, 30, tzinfo=timezone.utc)
+
+    for name, ids in (("20261120-18", ["a"]), ("20261120-21", ["z"])):
+        with gzip.open(tmp_path / f"{name}.jsonl.gz", "wt") as f:
+            f.writelines(json.dumps({"id": i}) + "\n" for i in ids)
+    out = backfill.HourFiles(tmp_path, hour(18), lambda r: r["id"])
+    assert not out.write(hour(18), {"id": "a"})  # already recorded
+    assert out.write(hour(18), {"id": "b"})      # appended to an hour the recorder has finished with
+    assert out.write(hour(19), {"id": "c"})      # an hour with no file yet
+    assert not out.write(hour(21), {"id": "d"})  # newest file: left alone
+    out.close("test")
+    assert out.n == 2 and out.held == 1
+    assert [r["id"] for r in classify.read_lines(tmp_path / "20261120-18.jsonl.gz")] == ["a", "b"]
+    assert [r["id"] for r in classify.read_lines(tmp_path / "20261120-19.jsonl.gz")] == ["c"]
+
+
+def test_parse_feed_reads_rss_and_atom():
+    rss = b"<rss><channel><item><title>A swarm</title><link>https://x.org/a</link><guid>g1</guid><pubDate>Tue, 01 Dec 2026 10:00:00 GMT</pubDate><description>&lt;p&gt;Many   agents&lt;/p&gt;</description></item></channel></rss>"
+    assert feeds.parse_feed(rss) == [{"id": "g1", "title": "A swarm", "link": "https://x.org/a", "published": "Tue, 01 Dec 2026 10:00:00 GMT", "summary": "Many agents"}]
+    atom = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>T</title><link href="https://x.org/b"/><id>i2</id><updated>2026-12-01T10:00:00Z</updated></entry></feed>'
+    assert feeds.parse_feed(atom) == [{"id": "i2", "title": "T", "link": "https://x.org/b", "published": "2026-12-01T10:00:00Z", "summary": ""}]
+
+
+def test_boards_only_read_fixed_addresses():
+    assert feeds.dig({"data": {"works": [1, 2]}}, "data.works") == [1, 2] and feeds.dig([3], "") == [3] and feeds.dig({"x": "y"}, "x.z") == []
+    # An item's full text is fetched only when its id is plain letters and digits, so text in a post can't steer a request.
+    assert feeds.PLAIN_ID.fullmatch("c96822f0") and not feeds.PLAIN_ID.fullmatch("1?action=create") and not feeds.PLAIN_ID.fullmatch("../x")
+    assert all(url.startswith("https://") and "{" not in url for url, *_ in feeds.BOARDS.values())
+
+
+def test_board_fields_differ_by_site():
+    assert classify.board_who({"author": {"handle": "h"}}) == "h" and classify.board_who({"bot_name": "ember"}) == "ember" and classify.board_who({}) is None
+    assert classify.board_text({"message": "hello", "title": "t"}) == "hello" and classify.board_text({"title": "t"}) == "t"
