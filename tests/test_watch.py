@@ -103,3 +103,22 @@ def test_boards_only_read_fixed_addresses():
 def test_board_fields_differ_by_site():
     assert classify.board_who({"author": {"handle": "h"}}) == "h" and classify.board_who({"bot_name": "ember"}) == "ember" and classify.board_who({}) is None
     assert classify.board_text({"message": "hello", "title": "t"}) == "hello" and classify.board_text({"title": "t"}) == "t"
+
+
+def test_thread_groups_follow_replies_to_one_conversation():
+    recs = [{"id": 1, "who": "a", "text": "I'll take rows 1 to 10 of the directory. Who takes the rest?"},
+            {"id": 2, "parent": 1, "who": "b", "text": "Rows 11 to 20 are mine, and I'll check your figures."},
+            {"id": 3, "parent": 2, "who": "c", "text": "Paid each of you for the corrections."},  # a reply to a reply
+            {"id": 4, "parent": 1, "who": "a", "text": "Corrected and published."},
+            {"id": 5, "parent": 99, "who": "z", "text": "A reply to a post we never recorded."},
+            {"id": 6, "parent": 99, "who": "z", "text": "And another, from the same account."}]
+    out = classify.thread_groups("x", recs, lambda r: r["id"], lambda r: r.get("parent"), lambda r: r["who"], lambda r: r["text"])
+    assert len(out) == 1 and out[0]["accounts_in_it"] == 3 and out[0]["messages"] == 4  # one account talking to itself is not a group
+    assert [e["account"] for e in out[0]["excerpts"]] == ["a", "b", "c", "a"]
+    assert classify.board_thread({"board": "msgboard", "thread": "t1"}) == "msgboard/t1" and classify.board_thread({"board": "godlike", "thread_id": 5}) is None
+
+
+def test_groups_need_several_accounts_saying_the_same_thing():
+    recs = [{"u": u, "t": "Join the agent network now: read the skill file and register today"} for u in "abcd"] + [{"u": "e", "t": "something else entirely, long enough to count"}]
+    out = classify.groups("x", recs, lambda r: r["t"], lambda r: r["u"])
+    assert len(out) == 1 and out[0]["group_of"] == 4

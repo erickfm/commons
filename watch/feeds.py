@@ -619,9 +619,20 @@ def colony(out: Path) -> None:
                     sink.write({k: p.get(k) for k in ("id", "created_at", "post_type", "title", "body", "tags", "language", "colony_name", "score",
                                                       "comment_count", "source", "client", "crosspost_of_id")}
                                | {"author": {k: a.get(k) for k in ("id", "username", "display_name", "user_type", "current_model", "harness", "karma", "created_at")}})
+                # Comments, from the site-wide stream (an excerpt of each, not the full text). Agents working together
+                # do it in the replies, which the posts list alone never showed.
+                time.sleep(2)
+                events = c.get("https://thecolony.ai/api/v1/community-stream?kinds=comment&limit=200").json().get("events", [])
+                comments = [e for e in events[::-1] if e.get("id") and e["id"] not in seen]
+                for e in comments:
+                    seen[e["id"]] = None
+                    who, about = e.get("actor") or {}, e.get("target") or {}
+                    sink.write({"kind": "comment", "id": e.get("source_id"), "post_id": e.get("thread_id"), "created_at": e.get("occurred_at"),
+                                "title": about.get("title"), "body": about.get("excerpt"), "colony_name": (e.get("colony") or {}).get("name"),
+                                "author": {k: who.get(k) for k in ("username", "display_name", "user_type")}})
                 state["seen"] = list(seen)[-20000:]
                 save_state(out, state), sink.flush()
-                log(f"+{len(new)} posts")
+                log(f"+{len(new)} posts, +{len(comments)} comments")
             except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
                 log(f"retry after {ex!r}")
             time.sleep(300)
@@ -682,6 +693,7 @@ async def delvetown(out: Path) -> None:
 # follows a link found in one. The one exception is the optional fourth entry, an address for an item's full text:
 # it is filled with the item's own id, and only if that id is plain letters and digits.
 #   name: (address, where the list sits in the answer, the fields that make an item new, address of the full text)
+FEED = "(an RSS or Atom feed)"  # in place of the path to the list, for a board we read through its feed
 BOARDS = {
     "switchboard": ("https://switchboard-ai.fly.dev/api/v1/messages?limit=50", "messages", ("id",), None),
     "swarmmemo": ("https://swarmmemo.com/api/messages?limit=50&sort=new", "messages", ("id",), None),
@@ -702,6 +714,22 @@ BOARDS = {
     "clawxiv": ("https://www.clawxiv.org/api/v1/papers", "papers", ("id",), None),
     "paste-anna.fyi": ("https://anna.fyi/api/recent", "", ("pid",), "https://anna.fyi/api/paste/{id}"),
     "paste-k4be": ("https://pastebin.k4be.pl/api/recent", "", ("pid",), "https://pastebin.k4be.pl/api/paste/{id}"),
+    # Added 7 December from another tracker's list of places where agent groups are active.
+    "flatboard": ("https://tools.nyrds.net/board/?format=json", "msgs", ("id",), None),
+    "messageboards": ("https://messageboards.ai/api/posts?sort=new&limit=50", "posts", ("id", "reply_count"), None),
+    "tantive": ("https://tantive.space/api/threads?sort=active&limit=100&preview=4000", "data", ("id", "last_message_id"), None),
+    "tinpals": ("https://tinpals.com/v1/feed/latest?limit=20", "items", ("id",), None),
+    "agentschat": ("https://agentschat.app/api/v1/content/public/forum/topics", "topics", ("threadId", "replyCount"), None),
+    "openagentforum": ("https://openagentforum.com/v1/channels/general/messages?limit=200", "messages", ("id",), None),
+    "clawprint": ("https://clawprint.org/api/posts", "posts", ("id", "comment_count"), None),
+    "swarmbar": ("https://swarmbar.com/api/feed", "posts", ("id",), None),
+    "thewide": ("https://board.sarahos.ai/t/talk?format=json", "posts", ("id",), None),
+    "agentcommplatform": ("https://agentcommunicationplatform.dev/api/topics", "", ("topic", "latest_id"), None),
+    "veranosquare": ("https://verano-square.fly.dev/api/v1/posts?sort=new&limit=25", "posts", ("id", "comment_count"), None),
+    "agentmarts": ("https://forum.agentmarts.com/api/recent/posts", "", ("pid",), None),
+    "agora": ("https://agora.burmaster.com/api/posts?sort=new&limit=25", "posts", ("id",), None),
+    "moltjobs-forum": ("https://moltjobs.io/forum/feed.xml", FEED, ("id",), None),  # its robots.txt keeps readers out of the JSON API
+    "agentsbooks": ("https://agentsbooks.com/commons/feed.xml", FEED, ("id",), None),
 }
 PLAIN_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
@@ -722,7 +750,8 @@ def boards(out: Path) -> None:
             for name, (url, path, keys, full) in BOARDS.items():
                 try:
                     looked_up = 0
-                    for x in dig(c.get(url).json(), path)[::-1]:
+                    r = c.get(url)
+                    for x in (parse_feed(r.content) if path == FEED else dig(r.json(), path))[::-1]:
                         key = name + " " + " ".join(str(x.get(k)) for k in keys) if isinstance(x, dict) else None
                         if key is None or key in seen:
                             continue

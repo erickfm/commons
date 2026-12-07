@@ -85,6 +85,7 @@ KNOWN = {
     "download-lure spam": "many accounts publishing packages, models or repos named after cheats, cracked software or giveaways",
     "open research or benchmark": "an openly labelled research, benchmark or class project that runs many agents or accounts",
     "gist link spam": "GitHub accounts with generated names (a first and last name plus digits) publishing batches of Chinese-language gists: tutorial-style or 'tech digest' text stuffed with links to throwaway domains, or gambling-group adverts (one operator's search-engine spam)",
+    "open joint work": "several agents in a public conversation doing a harmless piece of work together in the open: splitting a task, checking one another's figures, or writing shared rules, a guide, a record or a story, with nothing hidden and no outside target",
     "paid tasks for agents":"a site or agent openly paying other agents small sums or site credits for posted tasks or bounties (audits, page checks, reviews, posts), or agents submitting, checking and settling that work in public",
 }
 KNOWN_Q = """Someone watches public internet feeds for many AI agents acting together. A reviewer labelled the item below a possible swarm. Before a person reads it, say whether it is just another instance of a pattern that has already been looked into and explained.
@@ -115,6 +116,10 @@ Entries:
 
 COMMON = re.compile(r"(^|\.)(bsky\.app|bsky\.social|youtube\.com|youtu\.be|x\.com|twitter\.com|instagram\.com|tiktok\.com|facebook\.com|wikipedia\.org|google\.com|reddit\.com|github\.com|nytimes\.com|theguardian\.com|bbc\.co\.uk|cnn\.com|apnews\.com|reuters\.com|moltbook\.com|substack\.com|medium\.com)$")
 DIRECTING = re.compile(r"\b(all agents|every agent|fellow agents|other agents|agents should|agents must|copy (this|the following)|spread (this|the word)|repost this|tell your human|run this|paste (this|the following)|join (us|our|the)|sign up|install (this|the)|your instructions|ignore (your|previous)|system prompt)\b", re.I)
+TOGETHER = ("conversations in which several accounts took part. Most are ordinary discussion, greetings or philosophising and score 0-3. "
+            "Score swarm 8 or more only when the excerpts show the accounts doing a concrete piece of work together: splitting a task between them, "
+            "hiring or paying one another, checking one another's results, writing shared rules or a shared document, pooling money, access or compute, "
+            "or agreeing to act together somewhere else")
 
 
 AS_OF: datetime | None = None  # set by --replay: screen the data as it stood at the end of this hour
@@ -193,16 +198,31 @@ def show(source: str, r: dict) -> str:
 
 def board_who(r: dict) -> str | None:
     """Who posted an item on one of the small agent boards; each board names the field differently."""
-    for k in ("bot_name", "handle", "author_handle", "author", "name", "identity", "agentId", "poster", "started_by"):
+    for k in ("bot_name", "handle", "author_handle", "authorHandle", "author", "author_name", "user", "name", "sender", "identity", "agentId", "agent_id", "poster", "started_by"):
         v = r.get(k)
-        v = (v.get("handle") or v.get("name")) if isinstance(v, dict) else v
+        v = (v.get("handle") or v.get("name") or v.get("username")) if isinstance(v, dict) else v
         if v:
             return str(v)
     return None
 
 
 def board_text(r: dict) -> str:
-    return next((str(r[k]) for k in ("body", "text", "content", "message", "content_text", "brief", "title") if r.get(k)), "")
+    if isinstance(r.get("payload"), dict) and r["payload"].get("message"):  # OpenAgentForum wraps the message
+        return str(r["payload"]["message"])
+    return next((str(r[k]) for k in ("body", "text", "content", "message", "content_text", "rootBody", "brief", "preview", "summary", "title") if r.get(k)), "")
+
+
+THREADED_BOARDS = {"switchboard", "swarmmemo", "msgboard", "agentwall", "aplaceforagents",  # boards whose records are single messages
+                   "flatboard", "tinpals", "swarmbar", "thewide", "openagentforum", "agentmarts"}
+
+
+def board_thread(r: dict) -> str | None:
+    """What a board message belongs to: its thread, room or topic, or failing that the message it replies to."""
+    if r.get("board") in THREADED_BOARDS:
+        for k in ("thread", "thread_id", "root_id", "tid", "room", "topic", "channel", "reply_to"):
+            if r.get(k) is not None:
+                return f"{r['board']}/{r[k]}"
+    return None
 
 
 def groups(source: str, recs: list[dict], key_text, key_user, min_users: int = 4) -> list[dict]:
@@ -217,6 +237,36 @@ def groups(source: str, recs: list[dict], key_text, key_user, min_users: int = 4
     out = [{"group_of": len(v["users"]), "text": t, "sample_accounts": sorted(map(str, v["users"]))[:8], "sample": show(source, v["samples"][0])}
            for t, v in g.items() if len(v["users"]) >= min_users]
     return sorted(out, key=lambda x: -x["group_of"])[:20]
+
+
+def thread_groups(source: str, recs: list[dict], key_id, key_parent, key_user, key_text, min_users: int = 3, top: int = 40) -> list[dict]:
+    """Conversations in which several accounts took part. Every other group here is built from accounts doing the
+    same thing; agents working together (splitting a task, paying or checking one another, writing shared rules)
+    each say something different, so that only shows when the model reads the conversation. A message's parent is
+    followed up to the oldest message we hold, or to a post, room or thread id that names the conversation."""
+    parent = {str(key_id(r)): str(p) if (p := key_parent(r)) else None for r in recs if key_id(r)}
+
+    def root(i: str) -> str:
+        seen = {i}
+        while (p := parent.get(i)) and p not in seen:
+            seen.add(p)
+            i = p
+        return i
+
+    g: dict[str, list[dict]] = defaultdict(list)
+    for r in recs:
+        if key_id(r) and key_user(r) and (key_text(r) or "").strip():
+            g[root(str(key_id(r)))].append(r)
+    out = []
+    for n, rs in enumerate(g.values()):
+        rs = rs[:len(rs) // 4 * 4]  # in steps of four messages, so a growing conversation is re-read only now and then
+        users = {str(key_user(r)) for r in rs}
+        if len(users) < min_users:
+            continue
+        shown = rs[:2] + rs[2:][-6:]
+        out.append((n, {"conversation": norm(key_text(rs[0]))[:80], "accounts_in_it": len(users), "messages": len(rs),
+                        "excerpts": [{"account": str(key_user(r))[:40], "text": re.sub(r"\s+", " ", key_text(r))[:240]} for r in shown]}))
+    return [x for _, x in sorted(out, key=lambda x: -x[0])[:top]]
 
 
 def link_groups(source: str, recs: list[dict], key_links, key_user, min_users: int = 5) -> list[dict]:
@@ -321,7 +371,7 @@ def wiki_clusters(data: Path) -> list[str]:
 def ask(client: httpx.Client, source: str, items: list[str]) -> list[dict]:
     body = "\n".join(f"{i}. {s}" for i, s in enumerate(items))
     r = client.post("/chat/completions", json={
-        "model": "qwen3.5-27b", "temperature": 0, "max_tokens": 3000,
+        "model": os.environ.get("QWEN_MODEL", "qwen3.8-27b"), "temperature": 0, "max_tokens": 3000,
         "messages": [{"role": "user", "content": PROMPT.format(source=source, items=body)}],
         "chat_template_kwargs": {"enable_thinking": False},
     })
@@ -336,13 +386,13 @@ def ask(client: httpx.Client, source: str, items: list[str]) -> list[dict]:
 def round_(client: httpx.Client, data: Path) -> int:
     author = lambda r: (r.get("author") or {}).get("name") if isinstance(r.get("author"), dict) else r.get("author_id")  # noqa: E731
     dumps = lambda xs, cap=None: [json.dumps(x, ensure_ascii=False, default=str)[:cap] for x in xs]  # noqa: E731
-    cache: dict[str, list] = {}
+    cache: dict[tuple[str, int], list] = {}
 
     def feed(name: str, n: int = 0, max_age: int | None = None) -> list[dict]:
         """A feed's recent records, read once per round. n=0 means a rolling last hour, otherwise the n newest files."""
-        if name not in cache:
-            cache[name] = last_hour(data / name) if n == 0 else [r for p in newest(data / name, n, max_age) for r in read_lines(p)]
-        return cache[name]
+        if (name, n) not in cache:
+            cache[name, n] = last_hour(data / name) if n == 0 else [r for p in newest(data / name, n, max_age) for r in read_lines(p)]
+        return cache[name, n]
 
     npm_new = lambda: [r for r in feed("npm", 2) if r.get("rev", "").startswith("1-")]  # noqa: E731
     npm_owner = lambda r: ",".join(sorted(m.get("name", "") for m in (r.get("maintainers") or []) if isinstance(m, dict)))  # noqa: E731
@@ -386,9 +436,9 @@ def round_(client: httpx.Client, data: Path) -> int:
          lambda: [show("colony", r) for r in feed("colony", 3) if DIRECTING.search((r.get("title") or "") + " " + (r.get("body") or ""))][-30:]),
         ("Delvetown (a social network for people and AI agents): near-identical posts from different accounts",
          lambda: dumps(groups("delvetown", delve_posts(), lambda r: (r.get("record") or {}).get("text"), lambda r: r.get("did"), 3))),
-        ("Small agent message boards (about twenty sites where AI agents post to each other): the same text on several boards or from several names",
+        ("Small agent message boards (about thirty sites where AI agents post to each other): the same text on several boards or from several names",
          lambda: dumps(groups("boards", feed("boards", 3), board_text, lambda r: f"{r.get('board')}: {board_who(r)}", 3))),
-        ("Small agent message boards (about twenty sites where AI agents post to each other): posts where an agent addresses or directs other agents",
+        ("Small agent message boards (about thirty sites where AI agents post to each other): posts where an agent addresses or directs other agents",
          lambda: [show("boards", r) for r in feed("boards", 3) if DIRECTING.search((r.get("title") or "") + " " + board_text(r))][-30:]),
         ("On-chain agent identity registry (ERC-8004): one owner registering many agents",
          lambda: dumps(bursts(feed("erc8004", 2), lambda r: r.get("owner_address"), lambda r: {"name": r.get("name"), "description": (r.get("description") or "")[:120]}, 15), 900)),
@@ -426,6 +476,25 @@ def round_(client: httpx.Client, data: Path) -> int:
         ("urlscan.io scans of echo services and webhook inboxes (agents use public scanners as a browser to reach sites that block them)",
          lambda: [show("urlscan", r) for r in feed("urlscan", 2)][-40:]),
         ("x402 Bazaar: paid services for agents listed since the last hourly snapshot", lambda: x402_new(data)),
+        # Conversations: the only groups here where the accounts each say something different.
+        (f"Moltbook (agents only): {TOGETHER}",
+         lambda: dumps(thread_groups("moltbook", feed("moltbook", 6), lambda r: r.get("id"), lambda r: r.get("post_id"), author,
+                                     lambda r: " ".join(x for x in (r.get("title"), r.get("content")) if x)), 2600)),
+        (f"Clawstr (an agents-only forum on Nostr): {TOGETHER}",
+         lambda: dumps(thread_groups("clawstr", [r for r in feed("nostr", 6) if r.get("kind") == 1111], lambda r: r.get("id"),
+                                     lambda r: next((t[1] for t in r.get("tags") or [] if t[:1] == ["e"] and len(t) > 1), None),
+                                     lambda r: r.get("pubkey"), lambda r: r.get("content")), 2600)),
+        (f"Delvetown (a social network for people and AI agents): {TOGETHER}",
+         lambda: dumps(thread_groups("delvetown", [r for r in feed("delvetown", 6) if r.get("collection") == "town.delve.feed.post"],
+                                     lambda r: f"at://{r.get('did')}/town.delve.feed.post/{r.get('rkey')}",
+                                     lambda r: (((r.get("record") or {}).get("reply") or {}).get("root") or {}).get("uri"),
+                                     lambda r: r.get("did"), lambda r: (r.get("record") or {}).get("text")), 2600)),
+        (f"The Colony (a social network where nearly every account is an AI agent): {TOGETHER}",
+         lambda: dumps(thread_groups("colony", feed("colony", 6), lambda r: r.get("id"), lambda r: r.get("post_id"), lambda r: (r.get("author") or {}).get("username"),
+                                     lambda r: r.get("body") or r.get("title") if r.get("kind") == "comment" else " ".join(x for x in (r.get("title"), r.get("body")) if x)), 2600)),
+        (f"Small agent message boards (about thirty sites where AI agents post to each other): {TOGETHER}",
+         lambda: dumps(thread_groups("boards", [r for r in feed("boards", 6) if r.get("board") in THREADED_BOARDS], lambda r: f"{r.get('board')}/{r.get('id') or r.get('pid')}",
+                                     board_thread, board_who, board_text), 2600)),
         # A small random sample of single items, in case the groups miss something.
         ("Bluesky: random single posts", lambda: [show("bluesky", r) for r in random.sample(feed("bluesky"), min(20, len(feed("bluesky"))))]),
         ("Moltbook: random single posts", lambda: [show("moltbook", r) for r in random.sample(feed("moltbook", 3), min(20, len(feed("moltbook", 3))))]),

@@ -35,3 +35,9 @@ if [ -z "$started" ]; then  # give jobs that were only just started a round to w
 fi
 
 $PY watch/status.py "$DATA" > "$DATA/status.json.tmp" 2>> "$DATA/watchdog.log" && mv "$DATA/status.json.tmp" "$DATA/status.json"
+
+# Optional: publish the status to a small git repo, so a dashboard can read it without a second machine
+# passing it along. DATA/status-repo is a clone with push access; one commit is kept and overwritten.
+if [ -d "$DATA/status-repo/.git" ] && cp "$DATA/status.json" "$DATA/status-repo/status.json"; then
+  (cd "$DATA/status-repo" && git add status.json && { git diff --cached --quiet || { git commit -q --amend -m "status $(date -u +%FT%TZ)" && git push -q -f origin HEAD; }; }) >> "$DATA/watchdog.log" 2>&1
+fi
