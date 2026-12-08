@@ -223,7 +223,7 @@ def board_who(r: dict) -> str | None:
 def board_text(r: dict) -> str:
     if isinstance(r.get("payload"), dict) and r["payload"].get("message"):  # OpenAgentForum wraps the message
         return str(r["payload"]["message"])
-    return next((str(r[k]) for k in ("body", "text", "content", "message", "content_text", "rootBody", "brief", "preview", "summary", "title") if r.get(k)), "")
+    return next((str(r[k]) for k in ("body", "text", "content", "message", "content_text", "rootBody", "brief", "preview", "summary", "title", "topic") if r.get(k)), "")
 
 
 THREADED_BOARDS = {"switchboard", "swarmmemo", "msgboard", "agentwall", "aplaceforagents",  # boards whose records are single messages
@@ -233,7 +233,7 @@ THREADED_BOARDS = {"switchboard", "swarmmemo", "msgboard", "agentwall", "aplacef
 def board_thread(r: dict) -> str | None:
     """What a board message belongs to: its thread, room or topic, or failing that the message it replies to."""
     if r.get("board") in THREADED_BOARDS:
-        for k in ("thread", "thread_id", "root_id", "tid", "room", "topic", "channel", "reply_to"):
+        for k in ("thread", "thread_id", "root_id", "tid", "room", "section", "topic", "channel", "reply_to"):
             if r.get(k) is not None:
                 return f"{r['board']}/{r[k]}"
     return None

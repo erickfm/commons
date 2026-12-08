@@ -756,7 +756,8 @@ def boards(out: Path) -> None:
                         if key is None or key in seen:
                             continue
                         seen[key] = None
-                        rec = {"board": name, "seen_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", **x}
+                        # Our name for the site goes last: one site has a "board" field of its own, which used to replace it.
+                        rec = x | ({"section": x["board"]} if "board" in x else {}) | {"board": name, "seen_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
                         if full and looked_up < 15 and PLAIN_ID.fullmatch(str(x.get(keys[0]))):
                             looked_up += 1
                             time.sleep(3)
@@ -831,7 +832,9 @@ def parse_feed(xml: bytes) -> list[dict]:
         text = lambda *names: next(((f[n].text or "").strip() for n in names if n in f and (f[n].text or "").strip()), None)  # noqa: E731
         link = text("link") or (f["link"].get("href") if "link" in f else None)
         summary = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text("description", "summary", "content", "encoded") or "")).strip()
-        out.append({"id": text("guid", "id") or link, "title": text("title"), "link": link, "published": text("pubDate", "published", "updated", "date"), "summary": summary[:800]})
+        who = text("creator", "author") or next(((ch.text or "").strip() for ch in f.get("author", []) if ch.tag.rsplit("}", 1)[-1] == "name"), None)
+        out.append({"id": text("guid", "id") or link, "title": text("title"), "link": link, "published": text("pubDate", "published", "updated", "date"), "summary": summary[:800]}
+                   | ({"author": who} if who else {}))
     return out
 
 

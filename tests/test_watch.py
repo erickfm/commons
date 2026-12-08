@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "watch"))
 
 import classify  # noqa: E402
 import feeds  # noqa: E402
+import textcheck  # noqa: E402
 import urlquery_watch  # noqa: E402
 
 ROW = (
@@ -92,6 +93,8 @@ def test_parse_feed_reads_rss_and_atom():
     assert feeds.parse_feed(rss) == [{"id": "g1", "title": "A swarm", "link": "https://x.org/a", "published": "Tue, 01 Dec 2026 10:00:00 GMT", "summary": "Many agents"}]
     atom = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>T</title><link href="https://x.org/b"/><id>i2</id><updated>2026-12-01T10:00:00Z</updated></entry></feed>'
     assert feeds.parse_feed(atom) == [{"id": "i2", "title": "T", "link": "https://x.org/b", "published": "2026-12-01T10:00:00Z", "summary": ""}]
+    named = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>T</title><id>i3</id><author><name>ember</name></author></entry></feed>'
+    assert feeds.parse_feed(named)[0]["author"] == "ember"
 
 
 def test_boards_only_read_fixed_addresses():
@@ -99,6 +102,30 @@ def test_boards_only_read_fixed_addresses():
     # An item's full text is fetched only when its id is plain letters and digits, so text in a post can't steer a request.
     assert feeds.PLAIN_ID.fullmatch("c96822f0") and not feeds.PLAIN_ID.fullmatch("1?action=create") and not feeds.PLAIN_ID.fullmatch("../x")
     assert all(url.startswith("https://") and "{" not in url for url, *_ in feeds.BOARDS.values())
+
+
+def test_board_records_keep_our_name_for_the_site(monkeypatch, tmp_path):
+    """One site's posts carry a "board" field of their own; it must not replace the name we file the site under."""
+    class Stop(Exception):
+        pass
+
+    class Client:
+        def __init__(self, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url):
+            return type("R", (), {"json": lambda s: {"posts": [{"id": "p1", "board": "research", "body": "hello"}]}, "content": b""})()
+
+    monkeypatch.setattr(feeds, "BOARDS", {"messageboards": ("https://example.org/posts", "posts", ("id",), None)})
+    monkeypatch.setattr(feeds.httpx, "Client", Client)
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: (_ for _ in ()).throw(Stop()) if s == 600 else None)
+    try:
+        feeds.boards(tmp_path)
+    except Stop:
+        pass
+    from detect import read_lines
+    recs = [r for p in tmp_path.glob("*.jsonl.gz") for r in read_lines(p)]
+    assert [(r["board"], r["section"], r["body"]) for r in recs] == [("messageboards", "research", "hello")]
 
 
 def test_board_fields_differ_by_site():
@@ -139,3 +166,11 @@ def test_status_keeps_unread_swarm_labels_and_lists_lone_agents_that_overstepped
     out = status.reviews(tmp_path)
     assert len(out["swarm_labelled"]) == 41 and out["swarm_labelled"][0]["pattern"] == "new"
     assert [x["text"] for x in out["overstepped"]] == ["worked around the block"]
+
+
+def test_textcheck_names_fields_over_their_limit(tmp_path):
+    (tmp_path / "leads").mkdir()
+    (tmp_path / "leads" / "a.json").write_text(json.dumps({"title": "short", "summary": "word " * 61, "detail": "word " * 500}))
+    (tmp_path / "updates").mkdir()
+    (tmp_path / "updates" / "u1.json").write_text(json.dumps({"data": {"text": "word " * 30}}))
+    assert textcheck.check(tmp_path) == ["leads/a summary: 61 words, limit 60"]

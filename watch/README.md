@@ -79,6 +79,20 @@ Data goes to hourly gzip files outside the repo. Sites ask automated readers to 
 - **Hugging Face spam wave (22–26 November).** About 560 accounts published about 2,800 "model" repos under some 330 shared names taken from game cheats and cracked software (`99-nights-in-the-forest-script-2026` came from 105 accounts in one day). The counts come from a rough match on repo names. It is coordinated and automated, but reads as download-lure spam rather than AI agents acting together. Repo contents were not opened. By 2 December all 20 of 20 sampled accounts listed no models.
 - **An open agent-swarm research group (19 November).** The screen flagged the Hugging Face organisation `HuggingFaceSwarms` ("Hugging Face Agent Swarms Research", 11 members, not marked verified) for publishing 11 to 15 short-lived test Spaces in under an hour. A real multi-agent system, run in the open as research.
 
+## Writing for the dashboard
+
+Text nobody reads is the same as no text, so every hand-written field on the dashboard has a word limit. They live in `LIMITS` in `textcheck.py`; the main ones:
+
+| Field | Most words |
+|---|---|
+| Lead title, outcome, summary | 10, 15, 60 |
+| "Reported by others" entry: what, why, what we changed | 30, 20, 25 |
+| Log entry | 30, one event each |
+| Feed note | 12 |
+| Verdict, each "Needs you" item | 35, 25 |
+
+A lead's summary says what it is, how big, and why it is or is not a swarm. Evidence, counts and account names go in the document's `detail` field, which the page shows only behind "Full notes". To check, export the dashboard's documents to a folder and run `uv run python watch/textcheck.py FOLDER`.
+
 ## Settling leads
 
 A lead is not left at "checking". Each one is looked into until it is a find, explained, or ruled out, and the dashboard says which and why. On 2 December the nine leads then open were all settled from the recorded data: the Bluesky charity-appeal network is one operator's spam (about 70,000 posts from about 420 accounts, mostly suspended); the MCP registry flood was a security researcher's live test, deleted by 16 October; Moltbook's "fetch and follow" file is Moltbook's own setup guide; the two other Moltbook leads went nowhere; eight weeks of publictestwiki show three small agent episodes, each removed by admins within hours; Wayback captures of packed pages continue in bursts.
