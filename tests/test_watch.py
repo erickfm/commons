@@ -1,5 +1,6 @@
 """The swarm-watch helpers that parse other people's pages and group records."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -122,3 +123,19 @@ def test_groups_need_several_accounts_saying_the_same_thing():
     recs = [{"u": u, "t": "Join the agent network now: read the skill file and register today"} for u in "abcd"] + [{"u": "e", "t": "something else entirely, long enough to count"}]
     out = classify.groups("x", recs, lambda r: r["t"], lambda r: r["u"])
     assert len(out) == 1 and out[0]["group_of"] == 4
+
+
+def test_status_keeps_unread_swarm_labels_and_lists_lone_agents_that_overstepped(tmp_path):
+    from datetime import datetime, timezone
+
+    import status
+    (tmp_path / "flags").mkdir()
+    day = f"{datetime.now(timezone.utc):%Y%m%d}"
+    rows = [{"t": "2026-12-08T00:00", "source": "x: y", "why": "w", "item": "{}", "review": "swarm", "pattern": "new"}]
+    rows += [{"t": f"2026-12-08T01:{i:02d}", "source": "x", "why": "w", "item": "{}", "review": "swarm", "pattern": "open joint work"} for i in range(50)]
+    rows += [{"t": "2026-12-08T02:00", "source": "x", "why": "w", "item": json.dumps({"text": "worked around the block"}), "review": "single agent", "overstep": "overstepped"},
+             {"t": "2026-12-08T02:01", "source": "x", "why": "w", "item": "{}", "review": "single agent", "overstep": "ordinary"}]
+    (tmp_path / "flags" / f"reviewed-{day}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out = status.reviews(tmp_path)
+    assert len(out["swarm_labelled"]) == 41 and out["swarm_labelled"][0]["pattern"] == "new"
+    assert [x["text"] for x in out["overstepped"]] == ["worked around the block"]
