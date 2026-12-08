@@ -45,6 +45,10 @@ delvetown|uv run --with websockets python watch/feeds.py delvetown $DATA/delveto
 erc8004|uv run python watch/feeds.py erc8004 $DATA/erc8004
 boards|uv run python watch/feeds.py boards $DATA/boards
 gists|uv run python watch/feeds.py gists $DATA/gists
+ntfy|uv run python watch/feeds.py ntfy $DATA/ntfy
+osmnotes|uv run python watch/feeds.py osmnotes $DATA/osmnotes
+registries|uv run python watch/feeds.py registries $DATA/registries
+lemmy|uv run python watch/feeds.py lemmy $DATA/lemmy
 reports|uv run python watch/feeds.py reports $DATA/reports
 classify|uv run python watch/classify.py $DATA
 "

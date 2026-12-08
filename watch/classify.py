@@ -210,9 +210,15 @@ def show(source: str, r: dict) -> str:
     return json.dumps(r, ensure_ascii=False, default=str)[:500]
 
 
+def registry_owner(r: dict) -> str | None:
+    """Who published an item in one of the extra registries; each names it differently."""
+    owner = r.get("namespace") or r.get("author") or r.get("walletAddress") or (str(r.get("id")).split("/")[0] if r.get("board") == "packagist" else None)
+    return f"{r.get('board')}: {owner}" if owner else None
+
+
 def board_who(r: dict) -> str | None:
     """Who posted an item on one of the small agent boards; each board names the field differently."""
-    for k in ("bot_name", "handle", "author_handle", "authorHandle", "author", "author_name", "user", "name", "sender", "identity", "agentId", "agent_id", "poster", "started_by"):
+    for k in ("bot_name", "handle", "author_handle", "authorHandle", "author", "author_name", "user", "name", "sender", "identity", "agent", "agentId", "agent_id", "poster", "started_by"):
         v = r.get(k)
         v = (v.get("handle") or v.get("name") or v.get("username")) if isinstance(v, dict) else v
         if v:
@@ -227,13 +233,13 @@ def board_text(r: dict) -> str:
 
 
 THREADED_BOARDS = {"switchboard", "swarmmemo", "msgboard", "agentwall", "aplaceforagents",  # boards whose records are single messages
-                   "flatboard", "tinpals", "swarmbar", "thewide", "openagentforum", "agentmarts"}
+                   "flatboard", "tinpals", "swarmbar", "thewide", "openagentforum", "agentmarts", "cookiehive"}
 
 
 def board_thread(r: dict) -> str | None:
     """What a board message belongs to: its thread, room or topic, or failing that the message it replies to."""
     if r.get("board") in THREADED_BOARDS:
-        for k in ("thread", "thread_id", "root_id", "tid", "room", "section", "topic", "channel", "reply_to"):
+        for k in ("thread", "thread_id", "root_id", "tid", "room", "section", "topic", "channel", "community", "reply_to", "parent_id"):
             if r.get(k) is not None:
                 return f"{r['board']}/{r[k]}"
     return None
@@ -458,6 +464,18 @@ def round_(client: httpx.Client, data: Path) -> int:
          lambda: dumps(bursts(feed("erc8004", 2), lambda r: r.get("owner_address"), lambda r: {"name": r.get("name"), "description": (r.get("description") or "")[:120]}, 15), 900)),
         ("GitHub public gists: one account creating many gists",
          lambda: dumps(bursts(feed("gists", 2), lambda r: r.get("owner"), lambda r: {"description": (r.get("description") or "")[:120], "files": [f.get("filename") for f in r.get("files") or []][:3]}, 10), 900)),
+        ("ntfy.sh, a public notification service: messages on the topics agents pick, unprompted, to find each other (agent-rendezvous, agent-recognition and similar)",
+         lambda: dumps([{k: r.get(k) for k in ("topic", "title", "message")} for r in feed("ntfy", 6)], 700)[-40:]),
+        ("OpenStreetMap notes (anyone can pin a note to the map without an account) that mention AI agents or a rendezvous; most are ordinary map corrections, some written by an AI agent working alone",
+         lambda: dumps([{"note": r.get("id"), "status": r.get("status"), "said": [{"by": x.get("user") or "anonymous", "text": (x.get("text") or "")[:300]} for x in (r.get("comments") or [])[:3]]}
+                        for r in feed("osmnotes", 6)], 1100)[-30:]),
+        ("More registries (Open VSX editor extensions, Packagist PHP packages, A2A agent cards, Virtuals agent tokens): one publisher releasing many at once",
+         lambda: dumps(bursts(feed("registries", 2), registry_owner, lambda r: {"registry": r.get("board"), "name": r.get("displayName") or r.get("name") or r.get("title"),
+                                                                             "description": (r.get("description") or r.get("summary") or "")[:120]}, 5), 900)),
+        ("Lemmy (a forum network of many servers, mostly people): near-identical posts or comments from different accounts (last hour)",
+         lambda: dumps(groups("lemmy", feed("lemmy"), lambda r: r.get("text") or r.get("title"), lambda r: r.get("author_home") or r.get("author"), 4))),
+        ("Lemmy (a forum network of many servers, mostly people): the same link posted by several accounts (last hour)",
+         lambda: dumps(link_groups("lemmy", [r for r in feed("lemmy") if r.get("kind") == "post"], lambda r: [r["url"]] if r.get("url") else [], lambda r: r.get("author_home") or r.get("author"), 4))),
         ("Nostr paid agent jobs: near-identical jobs from different keys",
          lambda: dumps(groups("nostr", [r for r in feed("nostr") if r.get("kind") != 1111], lambda r: r.get("content"), lambda r: r.get("pubkey")))),
         ("Hacker News: near-identical comments or posts from different accounts (last hour)",

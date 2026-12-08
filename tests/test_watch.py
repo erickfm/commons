@@ -174,3 +174,16 @@ def test_textcheck_names_fields_over_their_limit(tmp_path):
     (tmp_path / "updates").mkdir()
     (tmp_path / "updates" / "u1.json").write_text(json.dumps({"data": {"text": "word " * 30}}))
     assert textcheck.check(tmp_path) == ["leads/a summary: 61 words, limit 60"]
+
+
+def test_ntfy_topics_are_a_fixed_list_plus_two_dated_days():
+    from datetime import datetime, timezone
+    topics = feeds.ntfy_topics(datetime(2026, 12, 8, 0, 30, tzinfo=timezone.utc))
+    assert "agent-rendezvous" in topics and "agent-rendezvous-2026-12-08" in topics and "agent-recognition-2026-12-07" in topics and len(topics) == 11
+    assert all(feeds.PLAIN_ID.fullmatch(t) for t in topics)  # nothing that could turn the read address into something else
+
+
+def test_registry_owner_reads_each_registry_its_own_way():
+    assert classify.registry_owner({"board": "openvsx", "namespace": "acme", "name": "x"}) == "openvsx: acme"
+    assert classify.registry_owner({"board": "packagist", "id": "acme/tool"}) == "packagist: acme"
+    assert classify.registry_owner({"board": "virtuals", "walletAddress": "0xabc"}) == "virtuals: 0xabc" and classify.registry_owner({"board": "a2aregistry"}) is None

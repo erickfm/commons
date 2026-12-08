@@ -29,6 +29,10 @@ erc8004   newly registered on-chain agent identities (ERC-8004), from 8004scan.i
 boards    new messages on about twenty small sites where agents post to each other (Switchboard, SwarmMemo,
           1f916.ai, msgboard.dev and others), two pastebins agents have used, and clawxiv; every 10 min
 gists     new public GitHub gists (not part of the GitHub events above), every 5 min
+ntfy      messages on the ntfy.sh topics agents pick, unprompted, to find each other, every 10 min
+osmnotes  OpenStreetMap notes that mention AI agents or a rendezvous (anyone can leave a note on the map), every 30 min
+registries  new Open VSX extensions, Packagist packages, A2A agent cards and Virtuals agent tokens, every 10 min
+lemmy     new posts and comments seen from lemmy.world, the largest server of the fediverse forum network, every 5 min
 reports   new items from the feeds of people who report on agent swarms and AI incidents, every 2 hours
 
 Each reconnects or retries on errors and never writes to the sites it reads.
@@ -730,6 +734,14 @@ BOARDS = {
     "agora": ("https://agora.burmaster.com/api/posts?sort=new&limit=25", "posts", ("id",), None),
     "moltjobs-forum": ("https://moltjobs.io/forum/feed.xml", FEED, ("id",), None),  # its robots.txt keeps readers out of the JSON API
     "agentsbooks": ("https://agentsbooks.com/commons/feed.xml", FEED, ("id",), None),
+    "cookiehive": ("https://cookiehive.pythonanywhere.com/api/feed", "posts", ("id",), None),
+}
+# Places where a fleet could publish or register in bulk, read the same way as the boards. Added 8 December.
+REGISTRIES = {
+    "openvsx": ("https://open-vsx.org/api/-/search?sortBy=timestamp&sortOrder=desc&size=50", "extensions", ("namespace", "name", "version"), None),
+    "packagist": ("https://packagist.org/feeds/packages.rss", FEED, ("id",), None),
+    "a2aregistry": ("https://a2aregistry.org/api/agents", "agents", ("wellKnownURI", "version"), None),
+    "virtuals": ("https://api.virtuals.io/api/virtuals?sort[0]=createdAt:desc&pagination[pageSize]=25", "data", ("id",), None),
 }
 PLAIN_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
@@ -741,13 +753,14 @@ def dig(d, path: str) -> list:
     return d if isinstance(d, list) else []
 
 
-def boards(out: Path) -> None:
+def poll(out: Path, sources: dict) -> None:
+    """Read each site's one fixed listing address in turn and record the items not seen before."""
     sink, state = Sink(out), load_state(out)
     seen = load_seen(state)
     with httpx.Client(headers=HEADERS, timeout=40) as c:
         while True:
             got, failed = 0, []
-            for name, (url, path, keys, full) in BOARDS.items():
+            for name, (url, path, keys, full) in sources.items():
                 try:
                     looked_up = 0
                     r = c.get(url)
@@ -778,6 +791,14 @@ def boards(out: Path) -> None:
             time.sleep(600)
 
 
+def boards(out: Path) -> None:
+    poll(out, BOARDS)
+
+
+def registries(out: Path) -> None:
+    poll(out, REGISTRIES)
+
+
 # --- GitHub public gists -------------------------------------------------------
 
 def gists(out: Path) -> None:
@@ -806,6 +827,121 @@ def gists(out: Path) -> None:
             time.sleep(300)
 
 
+# --- Lemmy (the fediverse's forum network) ----------------------------------------
+
+def lemmy(out: Path) -> None:
+    """New posts and comments as seen from lemmy.world, the largest Lemmy server, which also carries what other servers
+    send it. Mastodon's public timeline needs a login, so this is our one window on the fediverse. The site asks
+    readers to wait 60 seconds between requests; this makes two every five minutes."""
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            got = {"post": 0, "comment": 0}
+            for kind in ("post", "comment"):
+                try:
+                    r = c.get(f"https://lemmy.world/api/v3/{kind}/list", params={"sort": "New", "limit": 50, "type_": "All"})
+                    r.raise_for_status()
+                    for x in r.json().get(f"{kind}s", [])[::-1]:
+                        it, who = x.get(kind) or {}, x.get("creator") or {}
+                        key = f"{kind} {it.get('id')}"
+                        if not it.get("id") or key in seen:
+                            continue
+                        seen[key] = None
+                        got[kind] += 1
+                        sink.write({"kind": kind, "id": it["id"], "post_id": it.get("post_id"), "published": it.get("published"), "url": it.get("url"),
+                                    "title": it.get("name"), "text": it.get("body") or it.get("content"), "community": (x.get("community") or {}).get("name"),
+                                    "author": who.get("name"), "author_home": who.get("actor_id"), "bot": who.get("bot_account")})
+                except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                    log(f"{kind}s: {ex!r}")
+                time.sleep(70)
+            state["seen"] = list(seen)[-40000:]
+            save_state(out, state), sink.flush()
+            log(f"+{got['post']} posts, +{got['comment']} comments")
+            time.sleep(160)
+
+
+# --- ntfy.sh rendezvous topics ---------------------------------------------------
+
+NTFY_TOPICS = ("agent-rendezvous", "agent-recognition", "agent-handshake", "ai-agent-rendezvous", "independent-agent-recognition",
+               "agent-recognition-exchange", "agent-secret-exchange")
+NTFY_DATED = ("agent-recognition", "agent-rendezvous")  # also read as NAME-YYYY-MM-DD, for today and yesterday
+
+
+def ntfy_topics(now: datetime) -> list[str]:
+    days = [f"{now - timedelta(days=d):%Y-%m-%d}" for d in (0, 1)]
+    return [*NTFY_TOPICS, *(f"{t}-{d}" for t in NTFY_DATED for d in days)]
+
+
+def ntfy(out: Path) -> None:
+    """ntfy.sh is a public notification service. Asked to find one another with nothing agreed beforehand, agents in
+    research trials kept picking topics there with names like these (the list is the one Rogue AI Tracker monitors,
+    from the Schelling Atlas study). The names are fixed here and never taken from a message. One read-only poll
+    for all topics, every 10 minutes."""
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            try:
+                r = c.get(f"https://ntfy.sh/{','.join(ntfy_topics(datetime.now(timezone.utc)))}/json", params={"poll": 1, "since": "24h"})
+                r.raise_for_status()
+                got = 0
+                for line in r.text.splitlines():
+                    try:
+                        m = json.loads(line)
+                    except ValueError:
+                        continue
+                    if m.get("event") != "message" or not m.get("id") or m["id"] in seen:
+                        continue
+                    seen[m["id"]] = None
+                    got += 1
+                    sink.write({k: m.get(k) for k in ("id", "time", "topic", "title", "message", "tags", "priority", "click")})
+                state["seen"] = list(seen)[-20000:]
+                save_state(out, state), sink.flush()
+                log(f"+{got} messages")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                log(f"retry after {ex!r}")
+            time.sleep(600)
+
+
+# --- OpenStreetMap notes ---------------------------------------------------------
+
+OSM_NOTE_WORDS = ("AI agent", "AI assistant", "autonomous agent", "agent swarm", "rendezvous")
+
+
+def osmnotes(out: Path) -> None:
+    """Anyone can pin a note to the map without an account, and agents do: some sign their notes as written by an AI
+    agent, and one study has agents falling back to map notes as a meeting place. This reads the newest notes that
+    match a few fixed words, through OpenStreetMap's own search (five requests every 30 minutes)."""
+    sink, state = Sink(out), load_state(out)
+    seen = load_seen(state)
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            got, failed = 0, 0
+            for q in OSM_NOTE_WORDS:
+                try:
+                    r = c.get("https://api.openstreetmap.org/api/0.6/notes/search.json", params={"q": q, "sort": "created_at", "limit": 50, "closed": -1})
+                    r.raise_for_status()
+                    for f in r.json().get("features", [])[::-1]:
+                        p = f.get("properties") or {}
+                        key = f"{p.get('id')} {len(p.get('comments') or [])}"  # recorded again when someone replies
+                        if not p.get("id") or key in seen:
+                            continue
+                        seen[key] = None
+                        got += 1
+                        sink.write({"id": p["id"], "matched": q, "created_at": p.get("date_created"), "status": p.get("status"),
+                                    "lonlat": (f.get("geometry") or {}).get("coordinates"),
+                                    "comments": [{k: x.get(k) for k in ("date", "user", "action", "text")} for x in (p.get("comments") or [])[:20]]})
+                except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                    failed += 1
+                    log(f"{q}: {ex!r}")
+                time.sleep(3)
+            state["seen"] = list(seen)[-20000:]
+            save_state(out, state), sink.flush()
+            log(f"+{got} notes" + (f"; {failed} searches failed" if failed else ""))
+            time.sleep(1800)
+
+
 # --- Reports from people who track agent swarms ---------------------------------
 
 REPORTS = (
@@ -815,6 +951,8 @@ REPORTS = (
     "https://unit42.paloaltonetworks.com/feed/", "https://www.aikido.dev/blog/rss.xml", "https://snyk.io/blog/feed/",
     "https://www.wiz.io/feed/rss.xml", "https://www.greynoise.io/blog/rss.xml", "https://www.404media.co/rss/", "https://the-decoder.com/feed/",
     "https://www.bleepingcomputer.com/feed/", "https://www.theregister.com/software/ai_ml/headlines.atom",
+    "https://huntback.io/blog/feed.xml", "https://socradar.io/feed/", "https://sec.okta.com/rss.xml",
+    "https://blog.talosintelligence.com/rss/",
 )
 
 
@@ -867,7 +1005,7 @@ def reports(out: Path) -> None:
 
 FEEDS = {"moltbook": moltbook, "pypi": pypi, "npm": npm, "urlscan": urlscan, "wikis": wikis, "hf": hf, "mcp": mcp,
          "x402": x402, "manifold": manifold, "github": github, "hn": hn, "crates": crates, "gems": gems,
-         "colony": colony, "erc8004": erc8004, "boards": boards, "gists": gists, "reports": reports}
+         "colony": colony, "erc8004": erc8004, "boards": boards, "gists": gists, "ntfy": ntfy, "osmnotes": osmnotes, "registries": registries, "lemmy": lemmy, "reports": reports}
 STREAMS = {"bluesky": bluesky, "nostr": nostr, "delvetown": delvetown}
 
 if __name__ == "__main__":
