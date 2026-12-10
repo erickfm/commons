@@ -107,6 +107,25 @@ def reported_elsewhere(data: Path, days: int = 14) -> list[dict]:
     return sorted(out.values(), key=lambda x: x["t"])[-15:]
 
 
+def framework_counts(data: Path) -> list[dict]:
+    """Latest fork and star counts of the watched attack-agent frameworks, with the change in forks over a day and a week."""
+    by: dict[str, dict] = {}
+    for p in sorted((data / "frameworks").glob("*.jsonl.gz")):
+        for r in read_lines(p):
+            if r.get("repo") and r.get("day") and isinstance(r.get("forks"), int):
+                by.setdefault(r["repo"], {})[r["day"]] = r
+    out = []
+    for repo, days in by.items():
+        last = max(days)
+
+        def since(n: int) -> int | None:
+            d = f"{datetime.strptime(last, '%Y-%m-%d') - timedelta(days=n):%Y-%m-%d}"
+            return days[last]["forks"] - days[d]["forks"] if d in days else None
+
+        out.append({"repo": repo, "day": last, "forks": days[last]["forks"], "stars": days[last].get("stars"), "forks_1d": since(1), "forks_7d": since(7)})
+    return sorted(out, key=lambda x: -x["forks"])
+
+
 def main(data: Path) -> dict:
     counts_path = data / "counts.json"
     counts = json.loads(counts_path.read_text()) if counts_path.exists() else {}
@@ -132,7 +151,8 @@ def main(data: Path) -> dict:
         uptime_h = None
     return {"generated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "host": os.uname().nodename, "uptime_hours": uptime_h,
             "jobs_down": re.findall(r"^DOWN\s+(\S+)", up, re.M), "jobs_running": len(re.findall(r"^running", up, re.M)),
-            "feeds": feeds, "screening": screening | rv, "reported_elsewhere": reported_elsewhere(data), "watchdog_last_day": restarts}
+            "feeds": feeds, "screening": screening | rv, "reported_elsewhere": reported_elsewhere(data), "frameworks": framework_counts(data),
+            "watchdog_last_day": restarts}
 
 
 if __name__ == "__main__":

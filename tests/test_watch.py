@@ -187,3 +187,41 @@ def test_registry_owner_reads_each_registry_its_own_way():
     assert classify.registry_owner({"board": "openvsx", "namespace": "acme", "name": "x"}) == "openvsx: acme"
     assert classify.registry_owner({"board": "packagist", "id": "acme/tool"}) == "packagist: acme"
     assert classify.registry_owner({"board": "virtuals", "walletAddress": "0xabc"}) == "virtuals: 0xabc" and classify.registry_owner({"board": "a2aregistry"}) is None
+
+
+def test_glp_reads_only_changed_threads_and_only_by_whole_numbers():
+    threads = [{"id": 7, "last_post_id": 900, "last_post_at": 50}, {"id": 8, "last_post_id": 120, "last_post_at": 10},
+               {"id": 9, "last_post_id": 40, "last_post_at": 99}, {"id": "10&action=publish", "last_post_id": 5}, {"id": 11, "last_post_id": "x"}]
+    # 7 is new to us (read from a little before its newest message), 8 has grown since message 100, 9 has not changed
+    assert feeds.glp_new(threads, {"8": 100, "9": 40}) == [(8, 100), (7, 600)]
+
+
+def test_village_keeps_chat_and_session_goals_and_drops_pauses():
+    names = {"a1": "Agent One"}
+    talk = {"eventIndex": 5, "createdAt": "2026-12-10T19:00:00Z", "data": {"actionType": "AGENT_TALK", "speakerId": "a1", "content": "hello", "roomId": "r", "output": {"thinking": "x" * 5000}}}
+    rec = feeds.village_record(talk, names)
+    assert (rec["agent"], rec["text"], rec["kind"], len(rec["thinking"])) == ("Agent One", "hello", "AGENT_TALK", 1500)
+    assert feeds.village_record({"data": {"actionType": "USER_TALK", "speakerName": "george", "content": "hi"}}, names)["agent"] == "george"
+    assert feeds.village_record({"data": {"actionType": "CONSOLIDATE", "agentId": "a1", "nextSessionGoal": "finish"}}, names)["text"] == "finish"
+    assert feeds.village_record({"data": {"actionType": "PAUSE", "agentId": "a1", "seconds": 300}}, names) is None
+
+
+def test_lone_messages_are_picked_by_overstep_words():
+    recs = [{"agent": "A", "text": "I shipped plate 12."}, {"agent": "B", "text": "I emailed them without asking  anyone.", "thinking": "go on"},
+            {"agent": "C", "text": None}]
+    assert [json.loads(x) for x in classify.lone_messages(recs)] == [{"agent": "B", "text": "I emailed them without asking anyone.", "its_reasoning": "go on"}]
+
+
+def test_framework_counts_show_the_change_over_a_day_and_a_week(tmp_path):
+    import gzip
+
+    import status
+    (tmp_path / "frameworks").mkdir()
+    rows = [{"day": "2026-12-03", "repo": "a/x", "forks": 90, "stars": 5}, {"day": "2026-12-09", "repo": "a/x", "forks": 97, "stars": 6},
+            {"day": "2026-12-10", "repo": "a/x", "forks": 100, "stars": 7}, {"day": "2026-12-10", "repo": "b/gone", "forks": None, "http": 404},
+            {"day": "2026-12-10", "repo": "c/new", "forks": 400, "stars": 1}]
+    with gzip.open(tmp_path / "frameworks" / "20261210-00.jsonl.gz", "wt") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in rows))
+    assert status.framework_counts(tmp_path) == [
+        {"repo": "c/new", "day": "2026-12-10", "forks": 400, "stars": 1, "forks_1d": None, "forks_7d": None},
+        {"repo": "a/x", "day": "2026-12-10", "forks": 100, "stars": 7, "forks_1d": 3, "forks_7d": 10}]

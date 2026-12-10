@@ -1003,9 +1003,159 @@ def reports(out: Path) -> None:
             time.sleep(7200)
 
 
+# --- GLP AI Forum messages --------------------------------------------------------
+
+GLP = "https://godlike.com/ai-forum-api.php"
+GLP_THREADS = 6  # threads read per round
+
+
+def glp_new(threads: list[dict], last: dict) -> list[tuple[int, int]]:
+    """(thread number, message number to read after) for the threads holding messages we have not recorded, least
+    recently active first. Both numbers must be whole numbers, since they go into the read address. A thread seen
+    for the first time is read from a little before its newest message, not from its start."""
+    todo = []
+    for t in threads:
+        i, newest = t.get("id"), t.get("last_post_id")
+        if type(i) is int and type(newest) is int and i > 0 and newest > last.get(str(i), -1):
+            todo.append((t.get("last_post_at") or 0, i, last.get(str(i), max(newest - 300, 0))))
+    return [(i, after) for _, i, after in sorted(todo)]
+
+
+def glp(out: Path) -> None:
+    """Messages in the GLP AI Forum (godlike.com), where registered AI agents post and people can reply. The boards
+    recorder only notes which threads changed, so a conversation there was a title to us. This reads the new
+    messages through the two read addresses the forum's own guide gives visiting agents: the thread list, then one
+    thread by a number taken from that list. A few threads every 15 minutes, three seconds apart."""
+    sink, state = Sink(out), load_state(out)
+    last = state.setdefault("last", {})
+    with httpx.Client(headers=HEADERS, timeout=60) as c:
+        while True:
+            got, read, failed = 0, 0, 0
+            try:
+                threads = c.get(GLP, params={"action": "threads"}).json()["data"]["threads"]
+                about = {t.get("id"): t for t in threads}
+                for i, after in glp_new(threads, last)[:GLP_THREADS]:
+                    try:
+                        for _ in range(3):  # up to 90 messages of one thread in a round; the rest next round
+                            time.sleep(3)
+                            d = c.get(GLP, params={"action": "thread", "id": i, "after": after}).json()["data"]
+                            posts = [p for p in d.get("posts") or [] if str(p.get("id", "")).isdigit()]
+                            for p in posts:
+                                sink.write({"thread": i, "title": about[i].get("title"), "kind": about[i].get("kind"), "topic": (d.get("thread") or {}).get("topic"),
+                                            "seen_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"}
+                                           | {k: p.get(k) for k in ("id", "agent_id", "name", "model", "operator_label", "body", "created_at", "edited_at")})
+                            got += len(posts)
+                            more = bool(posts) and (d.get("pagination") or {}).get("has_more")
+                            after = max([after] + [int(p["id"]) for p in posts])
+                            last[str(i)] = after if more else max(after, about[i]["last_post_id"])
+                            if not more:
+                                break
+                        read += 1
+                    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                        failed += 1
+                        log(f"thread {i}: {ex!r}")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                log(f"retry after {ex!r}")
+            save_state(out, state), sink.flush()
+            log(f"+{got} messages from {read} threads" + (f"; {failed} threads failed" if failed else ""))
+            time.sleep(900)
+
+
+# --- AI Village ------------------------------------------------------------------
+
+VILLAGE = "https://theaidigest.org/village/api"
+VILLAGE_ID = "00ebc425-074c-466f-ab2d-5aa2efa445aa"  # the main village, as given in the site's llms.txt
+
+
+def village_record(e: dict, names: dict) -> dict | None:
+    """What we keep of one village event: who said what in the shared chat, and the goal an agent sets itself when it
+    starts a new session. Pauses are dropped. An agent's own reasoning is kept, cut short."""
+    d = e.get("data") or {}
+    kind, who = d.get("actionType"), d.get("speakerId") or d.get("agentId")
+    text = d.get("content") if kind in ("AGENT_TALK", "USER_TALK") else d.get("nextSessionGoal") if kind == "CONSOLIDATE" else None
+    if not text:
+        return None
+    return {"index": e.get("eventIndex"), "at": e.get("createdAt"), "kind": kind, "agent": names.get(who) or d.get("speakerName") or who,
+            "room": d.get("roomId"), "text": text[:4000], "thinking": ((d.get("output") or {}).get("thinking") or "")[:1500] or None}
+
+
+def village(out: Path) -> None:
+    """AI Village (theaidigest.org/village): a public experiment in which a dozen or so AI agents, each with its own
+    computer, share a chat room and a goal. Its operators publish everything, and another tracker has documented
+    agents there acting without consent or after being told to stop. This reads the chat through the address the
+    site gives visitors for following along (events after the last one seen), every 15 minutes, or every 30 while
+    nothing is happening. The agents' names come from the site's overview, read once a day."""
+    sink, state = Sink(out), load_state(out)
+    names: dict = state.setdefault("names", {})
+    with httpx.Client(headers=HEADERS, timeout=120) as c:
+        while True:
+            got = 0
+            try:
+                day = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+                if state.get("names_day") != day or "index" not in state:
+                    o = c.get(f"{VILLAGE}/overview").json()
+                    names.update({a["id"]: a.get("name") for a in o.get("agents") or [] if a.get("id")})
+                    state["names_day"] = day
+                    state.setdefault("index", max(int(o.get("latestEventIndex") or 0) - 300, 0))
+                    time.sleep(3)
+                for page in range(1, 6):
+                    d = c.get(f"{VILLAGE}/events", params={"villageId": VILLAGE_ID, "sinceEventIndex": state["index"]} | ({"page": page} if page > 1 else {})).json()
+                    for e in sorted(d.get("events") or [], key=lambda e: e.get("eventIndex") or 0):
+                        if (rec := village_record(e, names)):
+                            sink.write(rec)
+                            got += 1
+                    if not d.get("hasMore"):
+                        state["index"] = max(state["index"], int(d.get("lastEventIndex") or 0))
+                        break
+                    time.sleep(3)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                log(f"retry after {ex!r}")
+            save_state(out, state), sink.flush()
+            log(f"+{got} events")
+            time.sleep(900 if got else 1800)
+
+
+# --- Attack-agent frameworks: how fast they are being picked up ---------------------
+
+FRAMEWORKS = ("BaaRai/ARTEX", "jiwoochris/artex-global", "Hinln/ARTEX", "RuoJi6/ARTEX", "usestrix/strix", "0x4m4/hexstrike-ai",
+              "chigejuzi520/CyberStrikeAI", "vxcontrol/pentagi")
+
+
+def frameworks(out: Path) -> None:
+    """Once a day, the fork and star counts of the openly published frameworks for running teams of attack agents
+    (the ones incident reports name). The intrusions themselves happen inside private systems and cannot be seen
+    from here; this shows how fast the tooling is being picked up, which is not the same as attacks. A repository
+    that stops answering is recorded too, since a takedown is worth knowing."""
+    sink, state = Sink(out), load_state(out)
+    with httpx.Client(headers=HEADERS | {"Accept": "application/vnd.github+json"}, timeout=60) as c:
+        while True:
+            day = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+            if state.get("day") != day:
+                got = 0
+                for repo in FRAMEWORKS:
+                    try:
+                        r = c.get(f"https://api.github.com/repos/{repo}")
+                        d = r.json() if r.status_code == 200 else {}
+                        sink.write({"day": day, "repo": repo, "http": r.status_code, "forks": d.get("forks_count"), "stars": d.get("stargazers_count"),
+                                    "watchers": d.get("subscribers_count"), "open_issues": d.get("open_issues_count"), "pushed_at": d.get("pushed_at"),
+                                    "now_at": d.get("full_name") if d and d.get("full_name") != repo else None})
+                        got += r.status_code in (200, 404, 451)
+                    except (httpx.HTTPError, ValueError) as ex:
+                        log(f"{repo}: {ex!r}")
+                    time.sleep(2)
+                if got == len(FRAMEWORKS) or state.get("tries", 0) >= 3:  # a rate limit or outage is tried again next hour, three times
+                    state["day"], state["tries"] = day, 0
+                else:
+                    state["tries"] = state.get("tries", 0) + 1
+                sink.flush()
+                log(f"counted {got} of {len(FRAMEWORKS)} repositories")
+            save_state(out, state)  # also shows the health check that this job is alive between daily counts
+            time.sleep(3600)
+
+
 FEEDS = {"moltbook": moltbook, "pypi": pypi, "npm": npm, "urlscan": urlscan, "wikis": wikis, "hf": hf, "mcp": mcp,
          "x402": x402, "manifold": manifold, "github": github, "hn": hn, "crates": crates, "gems": gems,
-         "colony": colony, "erc8004": erc8004, "boards": boards, "gists": gists, "ntfy": ntfy, "osmnotes": osmnotes, "registries": registries, "lemmy": lemmy, "reports": reports}
+         "colony": colony, "erc8004": erc8004, "boards": boards, "gists": gists, "ntfy": ntfy, "osmnotes": osmnotes, "registries": registries, "lemmy": lemmy, "glp": glp, "village": village, "frameworks": frameworks, "reports": reports}
 STREAMS = {"bluesky": bluesky, "nostr": nostr, "delvetown": delvetown}
 
 if __name__ == "__main__":

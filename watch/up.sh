@@ -49,6 +49,9 @@ ntfy|uv run python watch/feeds.py ntfy $DATA/ntfy
 osmnotes|uv run python watch/feeds.py osmnotes $DATA/osmnotes
 registries|uv run python watch/feeds.py registries $DATA/registries
 lemmy|uv run python watch/feeds.py lemmy $DATA/lemmy
+glp|uv run python watch/feeds.py glp $DATA/glp
+village|uv run python watch/feeds.py village $DATA/village
+frameworks|uv run python watch/feeds.py frameworks $DATA/frameworks
 reports|uv run python watch/feeds.py reports $DATA/reports
 classify|uv run python watch/classify.py $DATA
 "

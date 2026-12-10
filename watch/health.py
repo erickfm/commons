@@ -19,7 +19,7 @@ from pathlib import Path
 MAX_QUIET = {
     "bluesky": 10, "wikimedia": 10, "wikilinks": 20, "nostr": 45, "npm": 20, "pypi": 20, "moltbook": 30, "hf": 30,
     "manifold": 30, "hn": 40, "crates": 30, "gems": 30, "wikis": 45, "urlscan": 130, "mcp": 100, "x402": 200,
-    "github": 200, "urlquery": 360, "colony": 20, "delvetown": 10, "erc8004": 35, "boards": 45, "gists": 20, "ntfy": 45, "osmnotes": 100, "registries": 45, "lemmy": 20, "reports": 400,
+    "github": 200, "urlquery": 360, "colony": 20, "delvetown": 10, "erc8004": 35, "boards": 45, "gists": 20, "ntfy": 45, "osmnotes": 100, "registries": 45, "lemmy": 20, "glp": 40, "village": 70, "frameworks": 130, "reports": 400,
 }
 
 
